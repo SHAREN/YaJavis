@@ -65,4 +65,48 @@ impl Decoder {
 }
 impl Drop for Encoder{fn drop(&mut self){unsafe{opus::opus_encoder_destroy(self.0.as_ptr());}}}
 impl Drop for Decoder{fn drop(&mut self){unsafe{opus::opus_decoder_destroy(self.0.as_ptr());}}}
+
+/// Encodes ready-made mono playback PCM in 20 ms audio frames.
+pub struct PlaybackEncoder {
+    state: Encoder,
+    frame_size: usize,
+    lookahead: usize,
+}
+
+impl PlaybackEncoder {
+    pub fn new(rate: usize) -> Result<Self, String> {
+        if !matches!(rate, 16_000 | 24_000 | 48_000) {
+            return Err("Неподдерживаемая частота нативного проигрывателя".into());
+        }
+        let mut error = 0;
+        let pointer = unsafe { opus::opus_encoder_create(rate as i32, 1, opus::OPUS_APPLICATION_AUDIO as i32, &mut error) };
+        let state = Encoder(NonNull::new(pointer).ok_or("Не создать кодек воспроизведения Opus")?);
+        if error != 0 {
+            return Err(format!("Ошибка Opus {error}"));
+        }
+        let mut lookahead = 0i32;
+        let status = unsafe { opus::opus_encoder_ctl(pointer, opus::OPUS_GET_LOOKAHEAD_REQUEST as i32, &mut lookahead as *mut i32) };
+        if status != 0 || lookahead < 0 || lookahead as usize >= rate / 50 {
+            return Err("Неверная задержка кодека Opus".into());
+        }
+        Ok(Self { state, frame_size: rate / 50, lookahead: lookahead as usize })
+    }
+
+    pub fn lookahead(&self) -> usize {
+        self.lookahead
+    }
+
+    pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, String> {
+        if pcm.len() != self.frame_size {
+            return Err("Нативное воспроизведение Opus требует кадр 20 мс".into());
+        }
+        let mut output = vec![0; 1275];
+        let n = unsafe { opus::opus_encode(self.state.0.as_ptr(), pcm.as_ptr(), pcm.len() as i32, output.as_mut_ptr(), output.len() as i32) };
+        if n < 0 {
+            return Err(format!("Ошибка кодирования Opus {n}"));
+        }
+        output.truncate(n as usize);
+        Ok(output)
+    }
+}
 #[cfg(test)]mod tests{use super::*;#[test]fn codec_roundtrip_and_packet_loss(){let mut encoder=Encoder::new().unwrap();let mut decoder=Decoder::new().unwrap();let pcm:Vec<_>=(0..320).map(|i|((i as f64*0.12).sin()*5000.0) as i16).collect();let packet=encoder.encode(&pcm).unwrap();assert!(!packet.is_empty());assert_eq!(decoder.decode(Some(&packet),false,5760).unwrap().len(),960);assert_eq!(decoder.decode(None,false,960).unwrap().len(),960);assert!(encoder.encode(&[0;319]).is_err());}}

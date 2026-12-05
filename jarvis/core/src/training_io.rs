@@ -153,10 +153,10 @@ impl AudioBatch {
     pub fn channel(
         rt: &tokio::runtime::Handle,
         host: Arc<Host>,
-    ) -> tokio::sync::mpsc::Sender<Value> {
+    ) -> tokio::sync::mpsc::Sender<(Value, crate::voice_mode::VoiceUse)> {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         rt.spawn(async move {
-            while let Some(frame) = rx.recv().await {
+            while let Some((frame, _voice)) = rx.recv().await {
                 let _ = call(&host, "training.observe", frame, Duration::from_secs(2)).await;
             }
         });

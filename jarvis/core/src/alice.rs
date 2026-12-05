@@ -282,9 +282,18 @@ fn vocalize_on(
                 }
                 if let Some(code) = extract_alice_event(&body) {
                     match code {
-                        6 => tts_started = true,            // TTS_STARTED
-                        1 if tts_started => return Ok(()),  // TTS_COMPLETED
-                        4 => return Err("штатный TTS Алисы сообщил об ошибке".into()), // ON_ALICE_ERROR
+                        6 => {
+                            tts_started = true;
+                            log::info!(target:"jarvis::native_status","alice_vocalize tts_started");
+                        }
+                        1 if tts_started => {
+                            log::info!(target:"jarvis::native_status","alice_vocalize tts_completed");
+                            return Ok(());
+                        }
+                        4 => {
+                            log::warn!(target:"jarvis::native_status","alice_vocalize tts_error");
+                            return Err("штатный TTS Алисы сообщил об ошибке".into());
+                        }
                         _ => {}
                     }
                 }
@@ -296,6 +305,7 @@ fn vocalize_on(
                 ) =>
             {
                 if !tts_started && started_at.elapsed() >= no_event_grace {
+                    log::info!(target:"jarvis::native_status","alice_vocalize no_tts_event");
                     return Ok(());
                 }
             }

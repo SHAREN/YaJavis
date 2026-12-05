@@ -455,6 +455,7 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub live_voices: Vec<CustomVoice>,
 
+    pub voice_mode: crate::voice_mode::VoiceMode,
     pub wake_enabled: bool,
     #[serde(default = "default_true")]
     pub wake_interrupt: bool,
@@ -466,6 +467,7 @@ pub struct Settings {
     pub voice_error_alice: bool,
     pub wake_profile: String,
     pub wake_check: bool,
+    pub wake_false_trigger_guard: bool,
     pub wake_sensitivity: i64,
     pub mic_boost_db: i64,
     pub mic_gain_db: i64,
@@ -568,6 +570,7 @@ impl Default for Settings {
                 Prompt { id: "bro".into(), name: "Братишка".into(), text: BRO_PROMPT.into() },
             ],
             live_voices: vec![],
+            voice_mode: Default::default(),
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,
@@ -575,6 +578,7 @@ impl Default for Settings {
             voice_error_alice: true,
             wake_profile: String::new(),
             wake_check: false,
+            wake_false_trigger_guard: false,
             wake_sensitivity: 5,
             mic_boost_db: 0,
             mic_gain_db: 0,
@@ -1189,6 +1193,26 @@ mod tests {
         assert_eq!(v["volume"], 33);
         assert_eq!(v["profiles"][0]["volume"], 30);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn false_trigger_guard_defaults_off_and_roundtrips_when_enabled() {
+        let dir = std::env::temp_dir().join(format!("jarvis-false-trigger-{}", rand_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"auto_once":1}"#).unwrap();
+
+        let store = Store::open(&path).unwrap();
+        assert!(!store.get().wake_false_trigger_guard);
+        store.update(|s| {
+            s.wake_false_trigger_guard = true;
+            Ok::<(), io::Error>(())
+        }).unwrap();
+
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["wake_false_trigger_guard"], true);
+        assert!(Store::open(&path).unwrap().get().wake_false_trigger_guard);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

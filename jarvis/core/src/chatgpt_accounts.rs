@@ -187,7 +187,17 @@ pub fn prepare(s: &mut Settings, p: &Value) -> Result<Value, String> {
             return Ok(s.chatgpt.clone());
         }
     }
-    Err("Нет доступного аккаунта ChatGPT: проверьте вход или дождитесь окончания ограничения в «Подключениях»".into())
+    // Keep the reason of a blocked active account instead of returning an
+    // ambiguous network-looking error on every retry during the local backoff.
+    if let Some(a) = s.chatgpt_accounts.iter().find(|a| a.id == s.chatgpt_active) {
+        match a.status.as_str() {
+            "limit" if a.retry_after > now() => return Err(format!("Ограничение ChatGPT: повторите позже [retry={}s]", a.retry_after.saturating_sub(now()).max(1))),
+            "auth" => return Err("Нужно заново войти в аккаунт ChatGPT".into()),
+            "access" => return Err("Аккаунту недоступен этот сервис ChatGPT".into()),
+            _ => {}
+        }
+    }
+    Err("Нет доступного входа ChatGPT".into())
 }
 pub fn failover(s: &mut Settings, p: &Value) -> Result<Value, String> {
     if s.chatgpt["_local_id"] != p["before"]["_local_id"]
@@ -327,6 +337,20 @@ mod tests {
         assert_eq!(s.chatgpt_accounts.len(), MAX_ACCOUNTS);
         assert_eq!(s.chatgpt_active, active);
         assert_eq!(s.chatgpt["refresh"], "reauthenticated");
+    }
+    #[test]
+    fn prepare_preserves_active_account_failure_reason() {
+        let mut s = Settings::default();
+        add(&mut s, auth("a")).unwrap();
+        s.chatgpt_accounts[0].status = "limit".into();
+        s.chatgpt_accounts[0].retry_after = now() + 60;
+        let err = prepare(&mut s, &Value::Null).unwrap_err();
+        assert!(err.starts_with("Ограничение ChatGPT"));
+        assert!(err.contains("[retry="));
+        s.chatgpt_accounts[0].status = "auth".into();
+        assert!(prepare(&mut s, &Value::Null).unwrap_err().contains("заново войти"));
+        s.chatgpt_accounts[0].status = "access".into();
+        assert!(prepare(&mut s, &Value::Null).unwrap_err().contains("недоступен этот сервис"));
     }
     #[test]
     fn failover_is_opt_in_and_stops_when_exhausted() {

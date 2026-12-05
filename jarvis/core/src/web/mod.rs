@@ -95,6 +95,7 @@ pub fn buttons_reset(app: &App) {
     log::info!("веб-настройки: пароль сброшен кнопками колонки");
     let e = app.engine.clone();
     std::thread::spawn(move || {
+        let Ok(_voice) = e.begin_voice() else { return };
         e.leds.show(crate::led::Mode::Thinking, "#00b4ff", 70, std::time::Duration::from_secs(3));
         e.system_notice(
             &crate::buttons::reset_chime(),
@@ -152,6 +153,7 @@ pub fn router(app: App) -> Router {
         .route("/api/wake-replies/cancel", post(talk::wake_replies_cancel))
         .route("/api/password", put(auth::change_password))
         .route("/api/settings", put(config::settings))
+        .route("/api/voice-mode", put(config::voice_mode))
         .route("/api/keys", put(keys::put))
         .route("/api/gemini-keys", put(keys::gemini_pool))
         .route("/api/eleven-keys", put(keys::eleven_pool))

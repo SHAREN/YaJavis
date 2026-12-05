@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod lite_capture;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

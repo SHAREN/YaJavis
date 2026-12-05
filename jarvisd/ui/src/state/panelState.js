@@ -56,7 +56,16 @@ export async function readJournal(signal) {
 // Что сейчас делает колонка: вид кольца, заголовок и пояснение.
 export function speakerState() {
   const sp = S.speaker, word = S.settings.wake_word || "Джарвис";
+  if (S.voice_integration?.mode === "alice_only") {
+    const stock = S.voice_integration.native_wake_word;
+    return { ring: "mute", title: "Только Алиса", text: stock ? `Штатное слово активации — «${stock}»` : "Голосовые функции Джарвиса выключены" };
+  }
   if (sp.talking) return { ring: "talk", title: "Идёт разговор", text: "Говорите — пока разговор открыт, звать по имени не нужно" };
+  if (S.voice_integration?.mode === "native_replacement") {
+    const stock = S.voice_integration.native_wake_word;
+    return { ring: "idle", title: "Нативный режим", text: S.voice_integration.native_unavailable
+      || (stock ? `Скажите «${stock}»` : "Используйте штатное слово активации") };
+  }
   if (!sp.mic) return { ring: "off", title: "Микрофон не подключён", text: sp.mic_why ? `Колонка не присылает звук: ${sp.mic_why}. Подробности — в «Журнале».` : "Колонка не присылает звук. Проверьте, что она включена и установка завершилась." };
   if (sp.wake_model && S.settings.wake_enabled) return { ring: "idle", title: `Жду фразу «${word}»`, text: `Скажите «${word}, …» или нажмите «Поговорить»` };
   return { ring: "mute", title: "Жду кнопку «Поговорить»", text: S.settings.wake_enabled ? `Модель для «${word}» ещё не установлена` : `Отклик на «${word}» выключен` };

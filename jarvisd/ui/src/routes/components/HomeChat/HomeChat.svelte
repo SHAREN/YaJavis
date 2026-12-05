@@ -42,6 +42,7 @@
       profile: S.profiles.find((profile) => profile.id === S.active) || S.profiles[0],
       state: speakerState(),
       wakeWord: S.settings.wake_word || "Джарвис",
+      panelVoice: !S.voice_integration?.mode || S.voice_integration.mode === "classic",
       talking: S.speaker.talking,
       phase: S.speaker.phase,
       turns: journal,
@@ -79,7 +80,7 @@
     if (!text || sending) return;
     sending = true;
     try {
-      await api("POST", "/api/say", { text, speak }, { signal });
+      await api("POST", "/api/say", { text, speak: speak && snapshot.panelVoice }, { signal });
       if (draft === submitted) draft = "";
       stickToBottom = true;
       followFeed();
@@ -129,7 +130,9 @@
   {:else}
     <div class="tg-empty">
       <b>Здесь будет переписка</b>
-      <span>Скажите «{snapshot.wakeWord}, какая погода?» — вопрос и ответ появятся тут</span>
+      {#if snapshot.panelVoice}
+        <span>Скажите «{snapshot.wakeWord}, какая погода?» — вопрос и ответ появятся тут</span>
+      {/if}
     </div>
   {/each}
 </div>
@@ -137,16 +140,18 @@
 <form class="tg-f" id="say-form" onsubmit={send}>
   <input type="text" id="say" maxlength="600" bind:value={draft} autocomplete="off" aria-label="Сообщение ассистенту"
     placeholder={snapshot.talking ? "Идёт разговор — можно и написать" : "Сообщение"}>
-  <button class="ib lg" class:on={speak} id="say-voice" type="button" aria-pressed={speak} onclick={toggleVoice}
-    data-tip={speak ? "Ответ прозвучит на колонке. Нажмите, чтобы отвечал только текстом" : "Ответ только текстом. Нажмите, чтобы читал вслух на колонке"}
-    aria-label="Читать ответ вслух на колонке">{@html icon(speak ? "voice" : "mute")}</button>
+  {#if snapshot.panelVoice}
+    <button class="ib lg" class:on={speak} id="say-voice" type="button" aria-pressed={speak} onclick={toggleVoice}
+      data-tip={speak ? "Ответ прозвучит на колонке. Нажмите, чтобы отвечал только текстом" : "Ответ только текстом. Нажмите, чтобы читал вслух на колонке"}
+      aria-label="Читать ответ вслух на колонке">{@html icon(speak ? "voice" : "mute")}</button>
+  {/if}
   {#if snapshot.talking}
     <button class="rb" id="stop" type="button" disabled={speakerActions.stop} onclick={() => controlSpeaker("stop")}
       data-tip="Оборвать разговор" aria-label="Стоп">{@html icon("stop", "solid")}</button>
   {/if}
   {#if typing}
     <button class="rb primary" id="send" type="submit" disabled={sending} aria-label="Отправить">{@html icon("send")}</button>
-  {:else}
+  {:else if snapshot.panelVoice}
     <button class="rb primary" id="talk" type="button" disabled={speakerActions.talk} onclick={() => controlSpeaker("talk")}
       data-tip="Колонка сразу начнёт слушать — как при голосовой активации" aria-label="Поговорить">{@html icon("mic")}</button>
   {/if}

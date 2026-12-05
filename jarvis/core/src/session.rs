@@ -14,6 +14,7 @@ use std::{
 /// Открытый голосовой разговор с моделью. Микрофон — в feed, голос модели — из канала take_audio.
 pub trait Session: Send + Sync {
     fn handles_commands(&self)->bool{false}
+    fn playback_dispatched(&self) {}
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);
     /// Голос модели (забрать один раз); канал закрывается, когда разговор оборвался.
@@ -44,6 +45,7 @@ struct DState {
     last_activity: Option<Instant>,
     last_input: Option<Instant>,
     delegations: i32,
+    native_wait: Option<NativeWait>,
     turn: i64,
     turn_user: String,
     turn_bot: String,
@@ -70,6 +72,185 @@ pub struct Dialog {
 }
 
 const PROMISES: &[&str] = &["поищу", "найду", "подберу", "включу", "включаю", "поставлю", "запущу"];
+
+/// Native GPT Live owns the turn until it has actually delivered speech.
+/// Do not conflate silence while the assistant is working with user inactivity.
+const NATIVE_AUDIO_TAIL: Duration = Duration::from_millis(1500);
+const NATIVE_WORK_LIMIT: Duration = Duration::from_secs(100);
+const NATIVE_RECOVERY_LIMIT: Duration = Duration::from_secs(15);
+const NATIVE_PROMISES: &[&str] = &["секунду", "секундочку", "секунд", "подожди", "погоди", "проверю", "посмотрю", "гляну", "уточню", "поищу", "найду", "подберу", "подожди немного"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativePhase { Listening, UserSpeech, Thinking, Tool, ToolResult, Speaking, Recovery }
+
+impl NativePhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Listening => "listening", Self::UserSpeech => "user_speech",
+            Self::Thinking => "thinking", Self::Tool => "tool",
+            Self::ToolResult => "tool_result", Self::Speaking => "speaking", Self::Recovery => "recovery",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeDecision { Keep, Idle, Warn, Failed }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeStatus {
+    pub phase: NativePhase,
+    pub changed: bool,
+    pub decision: NativeDecision,
+}
+
+struct NativeWait {
+    phase: NativePhase,
+    listening_since: Instant,
+    progress: Instant,
+    pending_reply: bool,
+    speech_active: bool,
+    response_open: bool,
+    result_pending: bool,
+    result_at: Option<Instant>,
+    output_onset: bool,
+    last_voice: Option<Instant>,
+    promise_latched: bool,
+    recovering: bool,
+}
+
+impl NativeWait {
+    fn new(now: Instant) -> Self {
+        Self {
+            phase: NativePhase::Listening, listening_since: now, progress: now,
+            pending_reply: false, speech_active: false, response_open: false,
+            result_pending: false, result_at: None, output_onset: false,
+            last_voice: None, promise_latched: false, recovering: false,
+        }
+    }
+
+    fn local_input(&mut self, now: Instant) {
+        // Local VQE activity is the fallback when the provider omits speech events.
+        // Do not turn the tail of our own playback into a new request.
+        if self.phase == NativePhase::Listening
+            && self.last_voice.is_none_or(|t| now.saturating_duration_since(t) >= NATIVE_AUDIO_TAIL)
+        {
+            self.pending_reply = true;
+            self.progress = now;
+            self.promise_latched = false;
+        }
+    }
+
+    fn input(&mut self, now: Instant, active: bool) {
+        self.speech_active = active;
+        self.pending_reply = true;
+        self.progress = now;
+        self.promise_latched = false;
+    }
+
+    fn transcript(&mut self, now: Instant) {
+        if self.speech_active || self.last_voice.is_none_or(|t| now.saturating_duration_since(t) >= NATIVE_AUDIO_TAIL) {
+            self.pending_reply = true;
+            self.progress = now;
+        }
+    }
+
+    fn response_started(&mut self, now: Instant) {
+        self.response_open = true;
+        self.pending_reply = true;
+        self.progress = now;
+    }
+
+    fn response_finished(&mut self, now: Instant) {
+        self.response_open = false;
+        self.progress = now;
+    }
+
+    fn output_started(&mut self, now: Instant) {
+        self.output_onset = true;
+        self.progress = now;
+    }
+
+    fn audio(&mut self, now: Instant) {
+        let onset = self.output_onset || self.last_voice.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(700));
+        self.output_onset = false;
+        self.last_voice = Some(now);
+        self.progress = now;
+        self.speech_active = false;
+        // A trailing frame from "one moment" is not the answer to a tool result.
+        if !self.result_pending || (onset && self.result_at.is_some_and(|t| now >= t)) {
+            self.result_pending = false;
+            self.result_at = None;
+            self.pending_reply = false;
+            self.recovering = false;
+        }
+    }
+
+    fn tool_started(&mut self, now: Instant) {
+        self.pending_reply = true;
+        self.progress = now;
+    }
+
+    fn tool_finished(&mut self, now: Instant) {
+        self.result_pending = true;
+        self.result_at = Some(now);
+        self.output_onset = false;
+        self.pending_reply = true;
+        self.progress = now;
+    }
+
+    fn recover(&mut self, now: Instant) {
+        self.pending_reply = true;
+        self.response_open = false;
+        self.speech_active = false;
+        self.result_pending = false;
+        self.result_at = None;
+        self.promise_latched = true;
+        self.recovering = true;
+        self.progress = now;
+    }
+
+    fn poll(&mut self, now: Instant, idle_s: f64, tools: i32, promise: bool, input: Option<Instant>) -> NativeStatus {
+        let speaking = self.last_voice.is_some_and(|t| now.saturating_duration_since(t) < NATIVE_AUDIO_TAIL);
+        if !speaking && promise && !self.promise_latched && !self.recovering && self.last_voice.is_some() {
+            self.promise_latched = true;
+            self.pending_reply = true;
+            self.progress = now;
+        }
+        let phase = if self.speech_active {
+            NativePhase::UserSpeech
+        } else if speaking {
+            NativePhase::Speaking
+        } else if self.recovering {
+            NativePhase::Recovery
+        } else if tools > 0 {
+            NativePhase::Tool
+        } else if self.result_pending {
+            NativePhase::ToolResult
+        } else if self.pending_reply || self.response_open {
+            NativePhase::Thinking
+        } else {
+            NativePhase::Listening
+        };
+        let changed = phase != self.phase;
+        if changed {
+            self.phase = phase;
+            if phase == NativePhase::Listening {
+                self.listening_since = now;
+            }
+        }
+        let elapsed = now.saturating_duration_since(self.progress);
+        let decision = match phase {
+            NativePhase::Listening if now.saturating_duration_since(input.map_or(self.listening_since, |t| t.max(self.listening_since))).as_secs_f64() >= idle_s => NativeDecision::Idle,
+            NativePhase::Listening | NativePhase::Speaking => NativeDecision::Keep,
+            NativePhase::Recovery if elapsed >= NATIVE_RECOVERY_LIMIT => NativeDecision::Failed,
+            NativePhase::UserSpeech if elapsed >= NATIVE_WORK_LIMIT && input.is_none_or(|t| now.saturating_duration_since(t) >= NATIVE_AUDIO_TAIL) => NativeDecision::Warn,
+            NativePhase::UserSpeech | NativePhase::Recovery => NativeDecision::Keep,
+            _ if elapsed >= NATIVE_WORK_LIMIT => NativeDecision::Warn,
+            _ => NativeDecision::Keep,
+        };
+        NativeStatus { phase, changed, decision }
+    }
+}
 
 /// Последнее предложение ответа.
 pub fn last_sentence(s: &str) -> &str {
@@ -179,6 +360,7 @@ impl Dialog {
 
     fn begin_user_fragment(&self, st: &mut DState, now: Instant) {
         st.last_activity = Some(now);
+        if let Some(wait) = st.native_wait.as_mut() { wait.transcript(now); }
         st.user_end = Some(now);
         // новая реплика: Джарвис уже успел поговорить (>1.5 с) — значит, это не запоздавший хвост расшифровки
         if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
@@ -243,6 +425,69 @@ impl Dialog {
         self.st.lock().unwrap().user_finalized
     }
 
+    pub(crate) fn enable_native_wait(&self) {
+        self.st.lock().unwrap().native_wait = Some(NativeWait::new(Instant::now()));
+    }
+
+    pub(crate) fn native_speech(&self, active: bool) {
+        if let Some(wait) = self.st.lock().unwrap().native_wait.as_mut() {
+            wait.input(Instant::now(), active);
+            log::info!(target: "jarvis::native_status", "native_provider_speech active={active}");
+        }
+    }
+
+    pub(crate) fn native_response(&self, started: bool) {
+        if let Some(wait) = self.st.lock().unwrap().native_wait.as_mut() {
+            if started { wait.response_started(Instant::now()); } else { wait.response_finished(Instant::now()); }
+            log::info!(target: "jarvis::native_status", "native_provider_response started={started}");
+        }
+    }
+
+    pub(crate) fn native_output_started(&self) {
+        if let Some(wait) = self.st.lock().unwrap().native_wait.as_mut() {
+            wait.output_started(Instant::now());
+        }
+    }
+
+    pub(crate) fn native_audio(&self, now: Instant) {
+        if let Some(wait) = self.st.lock().unwrap().native_wait.as_mut() {
+            wait.audio(now);
+        }
+    }
+
+    pub(crate) fn native_result_failed(&self) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(wait) = st.native_wait.as_mut() {
+            wait.pending_reply = true;
+            wait.progress = Instant::now().checked_sub(NATIVE_WORK_LIMIT).unwrap_or_else(Instant::now);
+            log::warn!(target: "jarvis::native_status", "native_tool_result_delivery_failed");
+        }
+    }
+
+    pub(crate) fn native_recover(&self) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(wait) = st.native_wait.as_mut() {
+            wait.recover(Instant::now());
+            st.delegations = 0;
+            log::warn!(target: "jarvis::native_status", "native_work_watchdog");
+        }
+    }
+
+    pub(crate) fn native_status(&self, idle_s: f64) -> Option<NativeStatus> {
+        let mut st = self.st.lock().unwrap();
+        if st.native_wait.is_none() { return None; }
+        let bot = st.turn_bot.trim();
+        let last = last_sentence(bot).to_lowercase();
+        let promise = !bot.ends_with('?') && (PROMISES.iter().any(|p| last.contains(p)) || NATIVE_PROMISES.iter().any(|p| last.contains(p)));
+        let input = st.last_input;
+        let tools = st.delegations;
+        let status = st.native_wait.as_mut()?.poll(Instant::now(), idle_s, tools, promise, input);
+        if status.changed {
+            log::info!(target: "jarvis::native_status", "native_phase={} idle_timer={} pending_tools={tools}", status.phase.label(), status.phase == NativePhase::Listening);
+        }
+        Some(status)
+    }
+
     pub fn provider_turn_complete(&self) {
         // Keep the text visible to the command handler until the next input arrives.
         self.st.lock().unwrap().turn_complete = true;
@@ -283,8 +528,20 @@ impl Dialog {
     /// Движок начал (+1) или закончил (−1) дело, во время которого молчание нормально.
     pub fn working(&self, delta: i32) {
         let mut st = self.st.lock().unwrap();
+        let before = st.delegations;
         st.delegations = (st.delegations + delta).max(0);
-        st.last_activity = Some(Instant::now());
+        let after = st.delegations;
+        let now = Instant::now();
+        st.last_activity = Some(now);
+        if let Some(wait) = st.native_wait.as_mut() {
+            if after > before {
+                wait.tool_started(now);
+                log::info!(target: "jarvis::native_status", "native_tool_started pending={after}");
+            } else if after < before {
+                wait.tool_finished(now);
+                log::info!(target: "jarvis::native_status", "native_tool_result_sent pending={after}");
+            }
+        }
     }
 
     pub fn delegations(&self) -> i32 {
@@ -370,7 +627,9 @@ impl Dialog {
 
     /// Local microphone activity can arrive well before the provider's transcription.
     pub fn heard_input(&self, at: Instant) {
-        self.st.lock().unwrap().last_input = Some(at);
+        let mut st = self.st.lock().unwrap();
+        st.last_input = Some(at);
+        if let Some(wait) = st.native_wait.as_mut() { wait.local_input(at); }
     }
 
     pub fn heard_input_since(&self, since: Instant) -> bool {
@@ -384,7 +643,12 @@ impl Dialog {
 
     /// Разговор только что открылся: тишину считаем отсюда.
     pub fn touch(&self) {
-        self.st.lock().unwrap().last_activity = Some(Instant::now());
+        let mut st = self.st.lock().unwrap();
+        let now = Instant::now();
+        st.last_activity = Some(now);
+        if let Some(wait) = st.native_wait.as_mut() {
+            wait.listening_since = now;
+        }
     }
 }
 
@@ -501,6 +765,79 @@ mod tests {
         assert!(dialog.idle_at(8.0, start + Duration::from_secs(16)));
         assert_eq!(dialog.user_turns(), 0);
         assert_eq!(dialog.utterance().0, 0);
+    }
+
+    #[test]
+    fn native_idle_clock_only_runs_while_waiting_for_user() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut wait = NativeWait::new(start);
+        assert_eq!(wait.poll(at(13), 12.0, 0, false, None).decision, NativeDecision::Idle);
+        wait.input(at(14), true);
+        assert_eq!(wait.poll(at(35), 12.0, 0, false, Some(at(35))).phase, NativePhase::UserSpeech);
+        wait.input(at(36), false);
+        wait.response_started(at(36));
+        let thinking = wait.poll(at(66), 12.0, 0, false, Some(at(35)));
+        assert_eq!((thinking.phase, thinking.decision), (NativePhase::Thinking, NativeDecision::Keep));
+        wait.audio(at(67));
+        wait.response_finished(at(67));
+        assert_eq!(wait.poll(at(68), 12.0, 0, false, None).phase, NativePhase::Speaking);
+        assert_eq!(wait.poll(at(69), 12.0, 0, false, None).phase, NativePhase::Listening);
+        assert_eq!(wait.poll(at(80), 12.0, 0, false, None).decision, NativeDecision::Keep);
+        assert_eq!(wait.poll(at(81), 12.0, 0, false, None).decision, NativeDecision::Idle);
+    }
+
+    #[test]
+    fn native_tool_result_stays_pending_until_new_audio_even_after_acknowledgement() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut wait = NativeWait::new(start);
+        wait.input(start, false);
+        wait.tool_started(at(1));
+        wait.audio(at(2));
+        let searching = wait.poll(at(32), 12.0, 2, false, None);
+        assert_eq!((searching.phase, searching.decision), (NativePhase::Tool, NativeDecision::Keep));
+        wait.tool_finished(at(35));
+        assert_eq!(wait.poll(at(44), 12.0, 1, false, None).phase, NativePhase::Tool);
+        wait.tool_finished(at(45));
+        let result_wait = wait.poll(at(63), 12.0, 0, false, None);
+        assert_eq!((result_wait.phase, result_wait.decision), (NativePhase::ToolResult, NativeDecision::Keep));
+        wait.audio(at(64));
+        assert_eq!(wait.poll(at(65), 12.0, 0, false, None).phase, NativePhase::Speaking);
+        assert_eq!(wait.poll(at(66), 12.0, 0, false, None).phase, NativePhase::Listening);
+        assert_eq!(wait.poll(at(77), 12.0, 0, false, None).decision, NativeDecision::Keep);
+        assert_eq!(wait.poll(at(78), 12.0, 0, false, None).decision, NativeDecision::Idle);
+    }
+
+    #[test]
+    fn native_tail_of_acknowledgement_is_not_a_tool_result() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut wait = NativeWait::new(start);
+        wait.tool_started(at(100));
+        wait.audio(at(200));
+        wait.tool_finished(at(250));
+        wait.audio(at(300));
+        assert!(wait.result_pending);
+        assert_eq!(wait.poll(at(20_000), 12.0, 0, false, None).phase, NativePhase::ToolResult);
+        wait.audio(at(21_000));
+        assert!(!wait.result_pending);
+    }
+
+    #[test]
+    fn native_missing_delegation_fallback_and_watchdog_are_bounded() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut wait = NativeWait::new(start);
+        wait.audio(at(1));
+        assert_eq!(wait.poll(at(3), 12.0, 0, true, None).phase, NativePhase::Thinking);
+        assert_eq!(wait.poll(at(50), 12.0, 0, true, None).decision, NativeDecision::Keep);
+        assert_eq!(wait.poll(at(103), 12.0, 0, true, None).decision, NativeDecision::Warn);
+        wait.recover(at(103));
+        assert_eq!(wait.poll(at(117), 12.0, 0, true, None).phase, NativePhase::Recovery);
+        assert_eq!(wait.poll(at(118), 12.0, 0, true, None).decision, NativeDecision::Failed);
+        wait.audio(at(119));
+        assert_eq!(wait.poll(at(121), 12.0, 0, true, None).phase, NativePhase::Listening);
     }
 
     #[test]

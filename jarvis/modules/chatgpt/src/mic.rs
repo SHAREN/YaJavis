@@ -11,35 +11,100 @@ const BLOCK: usize = 80;
 const CATCH_UP_ABOVE: usize = 960;
 /// Сколько тишины оставить перед речью и в паузе между словами (100 мс).
 const KEEP_PAUSE: usize = 1_600;
-#[derive(Default)]
-pub struct MicClock {
-    pub skipped_zero_samples: usize,
+/// Блок тише этого — тишина (выход Yandex VQE уже без шума и эха).
+const QUIET_AMP: u16 = 80;
+/// Conservative VQE silence threshold: preserve weak speech, only trim sustained near-zero input.
+pub const NATIVE_QUIET_AMP: u16 = 16;
+const OVERLAP: usize = 80;
+const NATIVE_KEEP_PAUSE: usize = 4_800; // 300ms, including internal turn pauses
+const NATIVE_MIN_BACKLOG: usize = 5_760; // 360ms
+
+/// Native capture can accumulate a question followed by silence before the
+/// transport drains the queue. Look through the entire backlog, not just its
+/// head. Remove only complete, strictly quiet blocks, keeping both edges of
+/// each pause. Never resample or drop a voiced block, and never touch live audio.
+pub fn compact_native_queue(queue: &mut Vec<i16>) -> usize {
+    if queue.len() < NATIVE_MIN_BACKLOG { return 0; }
+    let mut budget = (queue.len().saturating_sub(NATIVE_KEEP_PAUSE) / BLOCK) * BLOCK;
+    let mut skipped = 0;
+    let mut at = 0;
+    while at + BLOCK <= queue.len() && budget >= BLOCK {
+        if queue[at..at + BLOCK].iter().any(|v| v.unsigned_abs() > NATIVE_QUIET_AMP) {
+            at += BLOCK;
+            continue;
+        }
+        let start = at;
+        while at + BLOCK <= queue.len() && queue[at..at+BLOCK].iter().all(|v| v.unsigned_abs() <= NATIVE_QUIET_AMP) { at += BLOCK; }
+        let run = at - start;
+        let remove = run.saturating_sub(NATIVE_KEEP_PAUSE).min(budget);
+        if remove >= BLOCK {
+            let cut = start + NATIVE_KEEP_PAUSE / 2;
+            queue.drain(cut..cut+remove);
+            at -= remove;
+            budget -= remove;
+            skipped += remove;
+        }
+    }
+    skipped
 }
 
-fn quiet_lead(queue: &[i16]) -> usize {
+pub struct MicClock {
+    pub skipped_zero_samples: usize,
+    continuation: Option<[i16; OVERLAP]>,
+    quiet_amp: u16,
+    native: bool,
+}
+
+impl Default for MicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn quiet_lead(queue: &[i16], quiet_amp: u16) -> usize {
     queue
         .chunks_exact(BLOCK)
-        .take_while(|b| b.iter().all(|v| *v == 0))
+        .take_while(|b| b.iter().all(|v| v.unsigned_abs() <= quiet_amp))
         .count()
         * BLOCK
 }
 
 impl MicClock {
     pub fn new() -> Self {
-        Self::default()
+        Self { skipped_zero_samples: 0, continuation: None, quiet_amp: QUIET_AMP, native: false }
     }
 
+    pub fn native_catchup() -> Self {
+        Self { skipped_zero_samples: 0, continuation: None, quiet_amp: NATIVE_QUIET_AMP, native: true }
+    }
+
+    #[cfg(test)]
     pub fn take(&mut self, queue: &mut Vec<i16>) -> [i16; FRAME] {
+        self.take_with_count(queue).0
+    }
+
+    pub fn take_with_count(&mut self, queue: &mut Vec<i16>) -> ([i16; FRAME], usize) {
         let mut frame = [0; FRAME];
         let mut skip = 0;
-        if queue.len() > CATCH_UP_ABOVE {
-            skip = quiet_lead(queue).saturating_sub(KEEP_PAUSE);
+        if self.native {
+            compact_native_queue(queue);
+        } else if queue.len() > CATCH_UP_ABOVE {
+            skip = quiet_lead(queue, self.quiet_amp).saturating_sub(KEEP_PAUSE);
         }
         let count = (queue.len() - skip).min(FRAME);
         frame[..count].copy_from_slice(&queue[skip..skip + count]);
         self.skipped_zero_samples += skip;
-        queue.drain(..skip + count);
-        frame
+        // Стык двух кусков тишины сглаживаем, чтобы не было щелчка.
+        if skip > 0 && let Some(previous) = self.continuation.as_ref() {
+            for i in 0..OVERLAP.min(count) {
+                let n = i as i32;
+                frame[i] = ((i32::from(previous[i]) * (OVERLAP as i32 - n) + i32::from(frame[i]) * n) / OVERLAP as i32) as i16;
+            }
+        }
+        let consumed = skip + count;
+        self.continuation = queue.get(consumed..consumed + OVERLAP).and_then(|next| next.try_into().ok());
+        queue.drain(..consumed);
+        (frame, count)
     }
 }
 
@@ -114,5 +179,74 @@ mod tests {
         let mut small = vec![0i16; CATCH_UP_ABOVE];
         mic.take(&mut small);
         assert_eq!(small.len(), CATCH_UP_ABOVE - FRAME);
+    }
+
+    #[test]
+    fn native_catchup_trims_near_zero_noise_but_preserves_quiet_speech() {
+        let speech: Vec<i16> = voice(4800).into_iter().map(|v| v / 80).collect();
+        let mut queue = vec![8i16; 32000];
+        queue.extend_from_slice(&speech);
+        let mut clock = MicClock::native_catchup();
+        let mut out = Vec::new();
+        while !queue.is_empty() { out.extend(clock.take(&mut queue)); }
+        assert_eq!(&out[..4800], &[8;4800]);
+        assert_eq!(&out[4800..4800+speech.len()], &speech);
+        assert_eq!(out.len(), 9600);
+    }
+
+    #[test]
+    fn native_compacts_silence_behind_queued_speech_immediately() {
+        let first = vec![48i16; 6400];
+        let second = vec![-63i16; 4800];
+        let mut queue = first.clone();
+        queue.extend([8; 16000]);
+        queue.extend_from_slice(&second);
+        queue.extend([0; 12800]);
+        let mut expected = first;
+        expected.extend([8; 4800]);
+        expected.extend_from_slice(&second);
+        expected.extend([0; 4800]);
+        assert_eq!(compact_native_queue(&mut queue), 19200);
+        assert_eq!(queue, expected);
+        assert_eq!(compact_native_queue(&mut queue), 0);
+    }
+
+    #[test]
+    fn native_compaction_preserves_short_pauses_and_low_level_speech() {
+        let speech: Vec<i16> = voice(9600).into_iter().map(|v| v/80).collect();
+        let mut queue = vec![9i16; 1600];
+        queue.extend_from_slice(&speech);
+        queue.extend([0; 3200]);
+        queue.extend_from_slice(&speech);
+        let expected = queue.clone();
+        assert_eq!(compact_native_queue(&mut queue),0);
+        assert_eq!(queue,expected);
+        let mut live=vec![0;4800];
+        assert_eq!(compact_native_queue(&mut live),0);
+        assert_eq!(live.len(),4800);
+    }
+
+    #[test]
+    fn counts_real_capture_even_when_samples_are_zero() {
+        let mut queue = vec![0; 100];
+        let mut mic = MicClock::native_catchup();
+        let (frame, captured) = mic.take_with_count(&mut queue);
+        assert_eq!(frame, [0; FRAME]);
+        assert_eq!(captured, 100);
+        assert_eq!(mic.take_with_count(&mut queue).1, 0);
+    }
+
+    #[test]
+    fn native_rtp_catchup_keeps_signal_below_the_classic_noise_threshold() {
+        let mut queue = vec![0i16; 9600];
+        let speech: Vec<i16> = voice(4800).into_iter().map(|sample| sample / 80).collect();
+        queue.extend_from_slice(&speech);
+        let mut mic = MicClock::native_catchup();
+        let mut decoded = Vec::new();
+        while !queue.is_empty() {
+            decoded.extend(mic.take(&mut queue));
+        }
+        assert_eq!(&decoded[..4800], &vec![0; 4800]);
+        assert_eq!(&decoded[4800..4800 + speech.len()], speech);
     }
 }

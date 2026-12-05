@@ -57,18 +57,42 @@ pub async fn wake_replies_clear(State(app): State<App>, query: ProfileQuery) -> 
 }
 pub async fn say(State(app):State<App>,axum::Json(value):axum::Json<serde_json::Value>)->Response {
     let Some(text)=value["text"].as_str().map(str::trim).filter(|t|!t.is_empty() && t.len()<=16000)else{return super::bad("Текст: от 1 до 16000 байт");};
-    let text=text.to_string();let speak=value["speak"].as_bool().unwrap_or(true);let engine=app.engine.clone();
-    tokio::spawn(async move{engine.text_turn(text,speak).await;});ok()
+    let text = text.to_string();
+    let speak = value["speak"].as_bool().unwrap_or(true);
+    let voice = if speak {
+        match app.engine.begin_voice() {
+            Ok(voice) => Some(voice),
+            Err(error) => return super::bad(error),
+        }
+    } else {
+        None
+    };
+    let engine = app.engine.clone();
+    tokio::spawn(async move {
+        let _voice = voice;
+        engine.text_turn(text, speak).await;
+    });
+    ok()
 }
 
 pub async fn talk(State(app): State<App>) -> Response {
+    let _voice = match app.engine.begin_voice() {
+        Ok(voice) => voice,
+        Err(error) => return super::bad(error),
+    };
     app.engine.trigger("кнопка в настройках", 1.0);
     ok()
 }
 
 pub async fn stop(State(app): State<App>) -> Response {
     let e = app.engine.clone();
-    let _ = tokio::task::spawn_blocking(move || e.stop("кнопка в настройках")).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        if e.store.with(|s| s.voice_mode == crate::voice_mode::VoiceMode::NativeReplacement) {
+            e.end_chat("кнопка в настройках");
+        } else {
+            e.stop("кнопка в настройках");
+        }
+    }).await;
     ok()
 }
 

@@ -125,6 +125,7 @@ pub async fn capture(State(app): State<App>) -> Response {
     let mic = app.engine.mic.clone();
     let engine = app.engine.clone();
     let result = tokio::task::spawn_blocking(move || {
+        let _voice = engine.begin_voice()?;
         let _guard = guard;
         let _recording = engine.recording_word();
         let (id, rx) = mic.subscribe(32);

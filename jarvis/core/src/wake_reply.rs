@@ -147,6 +147,7 @@ impl Engine {
     /// Явный запуск генерации недостающих фраз по команде из панели.
     /// Без фоновых циклов и без прожига запасных ключей: при первом лимите сразу стоп.
     pub fn start_wake_reply_generation(self: &Arc<Self>, profile_id: &str) -> Result<Value, String> {
+        let voice = self.begin_voice()?;
         let settings = self.store.get();
         let profile = profile_by_id(&settings, profile_id);
         let missing = tts_missing_for_replies(&self.host, &settings, &profile);
@@ -206,6 +207,7 @@ impl Engine {
             .name("wake-reply-gen".into())
             .stack_size(512 * 1024)
             .spawn(move || {
+                let _voice = voice;
                 struct RunGuard<'a>(&'a Engine);
                 impl Drop for RunGuard<'_> {
                     fn drop(&mut self) {

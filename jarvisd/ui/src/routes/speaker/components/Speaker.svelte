@@ -75,6 +75,10 @@
   let wakeBusy = $state(false);
   let wakeTimer = null;
   let settings = $derived(state.settings);
+  let voiceMode = $derived(state.voice_integration?.mode || "classic");
+  let nativeUnavailable = $derived(state.voice_integration
+    ? state.voice_integration.native_unavailable
+    : "Нативный режим недоступен в этой сборке.");
   let word = $derived(profiles?.find((profile) => profile.id === selected)?.phrase || settings.wake_word || "Джарвис");
   let timezone = $derived(settings.timezone || "UTC");
   let language = $derived(settings.language ?? "ru");
@@ -217,6 +221,17 @@
       state = { ...state, settings: { ...settings, standalone_no_alice: value } };
       await refresh();
       if (!signal.aborted) toast(value ? "Режим без Алисы включён" : "Алиса снова подключена");
+    });
+  }
+
+  function changeVoiceMode(event) {
+    const select = event.currentTarget;
+    const mode = select.value;
+    select.value = voiceMode;
+    void enqueue("voice_mode", async () => {
+      await api("PUT", "/api/voice-mode", { mode }, { signal });
+      await refresh();
+      if (!signal.aborted) toast("Режим голосового ассистента изменён");
     });
   }
 
@@ -451,6 +466,9 @@
   {@render toggle("Озвучивать ошибки Алисой", "voice_error_alice", settings.voice_error_alice !== false,
     (value) => saveToggle("voice_error_alice", value, "Алиса сообщит, если голосовой ИИ не ответит", "Голосовые уведомления об ошибках выключены"),
     "Если голосовой движок не смог подключиться или упёрся в лимит после всех автопереключений, штатная Алиса коротко назовёт причину. Ночью и при команде «Стоп» не срабатывает.")}
+  {@render toggle("Защита от ложного пробуждения", "wake_false_trigger_guard", !!settings.wake_false_trigger_guard,
+    (value) => saveToggle("wake_false_trigger_guard", value, "Защита от ложного пробуждения включена", "Защита от ложного пробуждения выключена"),
+    "Закрывает локальный вызов, если после начала прослушивания 5 секунд нет речи или звука.")}
   {#if !settings.wake_word}
     {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
       (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
@@ -474,7 +492,28 @@
     <p class="note">Модель слова ещё не установлена — пока Джарвиса можно позвать только кнопкой «Поговорить» на главной.</p>
   {/if}
 {/snippet}
-{@render settingSection("Слово активации", "Колонка распознаёт его без интернета", wakeFields)}
+{#snippet voiceModeFields()}
+  <div class="f">
+    <label for="s-voice-mode">Режим</label>
+    <select id="s-voice-mode" aria-describedby="s-voice-native-info" value={voiceMode} disabled={pending.has("voice_mode")} onchange={changeVoiceMode}>
+      <option value="classic">Классический — Алиса + Джарвис</option>
+      <option value="native_replacement" disabled={Boolean(nativeUnavailable)}>Нативный — испытательный стенд</option>
+      <option value="alice_only">Только Алиса</option>
+    </select>
+    <p id="s-voice-native-info" class="why">{nativeUnavailable || "Доступна испытательная интеграция со штатным словом активации."}</p>
+    {#if state.voice_integration?.native_wake_word}
+      <p class="why">Штатное слово активации — «{state.voice_integration.native_wake_word}».</p>
+    {/if}
+    {#if voiceMode === "native_replacement" && state.voice_integration?.native_playback}
+      <p class="why">Вывод звука — {state.voice_integration.native_playback === "opus" ? "проигрыватель Яндекса (испытание)" : "обычный проигрыватель YaJarvis"}.</p>
+    {/if}
+  </div>
+{/snippet}
+{@render settingSection("Режим голосового ассистента", "", voiceModeFields)}
+
+{#if voiceMode === "classic"}
+  {@render settingSection("Слово активации", "Колонка распознаёт его без интернета", wakeFields)}
+{/if}
 
 {#snippet languageFields()}
   <div class="seg" role="group" aria-label="Язык общения">
@@ -493,6 +532,8 @@
 {#snippet lightingFields()}
   <Lighting />
 {/snippet}
-{@render settingSection("Подсветка",
-  "Кольцо Джарвиса. Цвета у каждого ассистента свои — в его настройках. У Алисы подсветка своя и не меняется",
-  lightingFields)}
+{#if voiceMode === "classic"}
+  {@render settingSection("Подсветка",
+    "Кольцо Джарвиса. Цвета у каждого ассистента свои — в его настройках. У Алисы подсветка своя и не меняется",
+    lightingFields)}
+{/if}

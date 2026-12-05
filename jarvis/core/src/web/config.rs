@@ -13,6 +13,15 @@ use std::collections::HashMap;
 fn invalid(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::other(msg.into())
 }
+fn require_native_profile(s: &Settings, p: &Profile, is_active: bool) -> Result<(), std::io::Error> {
+    if is_active
+        && s.voice_mode == crate::voice_mode::VoiceMode::NativeReplacement
+        && !crate::engine::native_profile(p)
+    {
+        return Err(invalid("В нативном режиме активный профиль должен использовать провайдера с двусторонним голосом"));
+    }
+    Ok(())
+}
 fn timezone(s: &str) -> Result<(), std::io::Error> {
     jiff::tz::TimeZone::get(s)
         .map(|_| ())
@@ -46,6 +55,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_reply_enabled",
         "voice_error_alice",
         "wake_check",
+        "wake_false_trigger_guard",
         "vpn",
         "wake_sensitivity",
         "mic_boost_db",
@@ -198,6 +208,37 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     }
     ok()
 }
+
+#[derive(serde::Deserialize)]
+pub struct VoiceModeRequest {
+    mode: String,
+}
+
+pub async fn voice_mode(State(app): State<App>, Json(request): Json<VoiceModeRequest>) -> Response {
+    use crate::voice_mode::VoiceMode;
+    let mode = match request.mode.as_str() {
+        "classic" => VoiceMode::Classic,
+        "alice_only" => VoiceMode::AliceOnly,
+        "native_replacement" => {
+            if let Err(error) = app.engine.native_lab_check().await {
+                return reply(StatusCode::CONFLICT, json!({"error": error}));
+            }
+            VoiceMode::NativeReplacement
+        }
+        _ => return bad("Неизвестный режим голосового ассистента"),
+    };
+    match tokio::task::spawn_blocking(move || app.engine.switch_voice_mode(mode)).await {
+        Ok(Ok(())) => reply(StatusCode::OK, json!({"ok": true, "mode": mode})),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            reply(StatusCode::CONFLICT, json!({"error": e.to_string()}))
+        }
+        Ok(Err(e)) => {
+            log::warn!("Не удалось сохранить режим голосового ассистента: {e}");
+            reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "Не удалось сохранить режим"}))
+        }
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "Не удалось переключить режим"})),
+    }
+}
 pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Response {
     p.name = p.name.trim().into();
     if p.name.is_empty() || p.name.chars().count() > 40 {
@@ -301,6 +342,7 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         {
             return Err(invalid("Ассистент с таким именем уже есть"));
         }
+        require_native_profile(s, &p, p.id == s.active)?;
         if let Some(old) = s
             .profiles
             .iter_mut()
@@ -343,9 +385,10 @@ pub async fn active(State(app): State<App>, Json(v): Json<Value>) -> Response {
         .and_then(Value::as_str)
         .unwrap_or("");
     match app.store.update(|s| -> Result<(), std::io::Error> {
-        if !s.profiles.iter().any(|p| p.id == id) {
+        let Some(profile) = s.profiles.iter().find(|p| p.id == id) else {
             return Err(invalid("Нет такого ассистента"));
-        }
+        };
+        require_native_profile(s, profile, true)?;
         s.active = id.into();
         Ok(())
     }) {
@@ -440,6 +483,10 @@ mod tests {
         assert!(!s.wake_reply_enabled);
         assert!(s.train_voice_review);
         assert!(s.wake_enabled);
+        patch_settings(&mut s, &json!({"wake_false_trigger_guard":true})).unwrap();
+        assert!(s.wake_false_trigger_guard);
+        patch_settings(&mut s, &json!({"wake_false_trigger_guard":false})).unwrap();
+        assert!(!s.wake_false_trigger_guard);
         assert!(s.vpn["chatgpt"] && s.vpn["youtube"]);
         assert!(patch_settings(&mut s, &json!({"password_hash":"replace"})).is_err());
         patch_settings(&mut s, &json!({"gemini_voice_likes":[{"id":"en-us-advisor-1","name":" Advisor ","note":"x"},{"id":"en-us-advisor-1"}]})).unwrap();
@@ -453,5 +500,19 @@ mod tests {
         assert_eq!(s.led.style, "system");
         assert!(patch_settings(&mut s, &json!({"led":{"style":"unknown"}})).is_err());
         assert_eq!(s.led.style, "system");
+    }
+
+    #[test]
+    fn native_mode_rejects_an_incompatible_active_profile_edit_or_selection() {
+        let mut s = Settings::default();
+        s.voice_mode = crate::voice_mode::VoiceMode::NativeReplacement;
+        let classic = Profile { id: s.active.clone(), engine: "classic".into(), mode: "classic".into(), ..Profile::default() };
+        assert!(require_native_profile(&s, &classic, true).is_err());
+        assert!(require_native_profile(&s, &classic, false).is_ok());
+
+        let native = Profile { id: s.active.clone(), engine: "chatgpt".into(), mode: "live".into(), ..Profile::default() };
+        assert!(require_native_profile(&s, &native, true).is_ok());
+        s.voice_mode = crate::voice_mode::VoiceMode::Classic;
+        assert!(require_native_profile(&s, &classic, true).is_ok());
     }
 }

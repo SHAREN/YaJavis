@@ -4,7 +4,7 @@
 use crate::{
     journal::Journal,
     plugins::{BoxFut, Host, Runtime},
-    session::{Dialog, Session, queue_mic, take_mic},
+    session::{Dialog, Session, queue_mic},
     settings::{BACKEND_MODELS, Profile},
     tools::Tools,
 };
@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Condvar, LazyLock, Mutex, Weak,
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,6 +31,62 @@ const LIVE_MODEL: &str = "GPT-Live по подписке";
 pub static LIMITED_UNTIL: AtomicI64 = AtomicI64::new(0);
 /// Сколько звука микрофона (16 кГц) уходит плагину за такт 20 мс.
 const FEED_MAX: usize = 3200;
+static NEXT_LATENCY_TRACE: AtomicU64 = AtomicU64::new(1);
+// Diagnostic aggregates only: no PCM, transcript or upstream identifiers are retained.
+#[derive(Default)]
+pub(crate) struct DiagLevels {
+    samples: u64,
+    energy: u64,
+    peak: u16,
+    quiet: u64,
+    above_75: u64,
+    above_220: u64,
+    clipped: u64,
+}
+impl DiagLevels {
+    pub(crate) fn observe(&mut self, pcm: &[i16]) {
+        self.samples += pcm.len() as u64;
+        for &sample in pcm {
+            let a = sample.unsigned_abs();
+            self.energy += u64::from(a) * u64::from(a);
+            self.peak = self.peak.max(a);
+            self.quiet += u64::from(a <= 16);
+            self.above_75 += u64::from(a > 75);
+            self.above_220 += u64::from(a > 220);
+            self.clipped += u64::from(a >= 32767);
+        }
+    }
+    fn rms(&self) -> u64 {
+        if self.samples == 0 { 0 } else { ((self.energy as f64 / self.samples as f64).sqrt()) as u64 }
+    }
+    pub(crate) fn report(&self, trace:u64, elapsed:u128, stage:&str) {
+        log::info!(target:"jarvis::native_status", "voice_latency trace={trace} mode=native stage={stage} elapsed_ms={elapsed} samples={} rms={} peak={} quiet_samples={} above_75={} above_220={} clipped={}", self.samples,self.rms(),self.peak,self.quiet,self.above_75,self.above_220,self.clipped);
+    }
+}
+#[derive(Default)]
+struct LatencyCore {
+    turn: u64,
+    vad_stop: Option<Instant>,
+    first_output: Option<Instant>,
+    last_pcm_voice: Option<Instant>,
+    last_playback_voice: Option<Instant>,
+    pcm_onset: u64,
+    playback_onset: u64,
+    last_local_activity: Option<Instant>,
+    skipped: usize,
+    max_queue: usize,
+    mic_levels: DiagLevels,
+    sent_levels: DiagLevels,
+    mic_report_at: Option<Instant>,
+    out_received: u64,
+    out_blocked: u64,
+    out_enqueued: u64,
+    out_full: u64,
+    bot_fragments: u64,
+    bot_chars: u64,
+}
+
+
 fn unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -98,8 +154,73 @@ pub struct ChatGptSession {
     /// Тайминги текущей реплики: конец фразы хозяина, первый текст ответа, был ли уже голос.
     turn:Mutex<TurnTiming>,
     last_input: Mutex<Option<Instant>>,
+    latency_trace: u64,
+    latency: Mutex<LatencyCore>,
     proxy: Option<Arc<crate::vpn::Proxy>>,
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
+    barge_in: Option<Mutex<NativeBargeIn>>,
+    interrupted: AtomicBool,
+    station_capture_owner: Option<u32>,
+    native_turn: Option<Weak<crate::native_lab::Turn>>,
+}
+
+#[derive(Default)]
+struct NativeBargeIn {
+    last_voiced: Option<Instant>,
+    hold: bool,
+}
+
+impl NativeBargeIn {
+    fn speech_started(&mut self, now: Instant) -> bool {
+        if self.last_voiced.take().is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2)) {
+            self.hold = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn output(&mut self, now: Instant, voiced: bool) -> bool {
+        if self.hold {
+            return false;
+        }
+        if voiced {
+            self.last_voiced = Some(now);
+        }
+        true
+    }
+
+    fn resume(&mut self) {
+        self.hold = false;
+    }
+}
+
+#[cfg(test)]
+mod native_barge_in_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_levels_count_only_aggregates() {
+        let mut d=DiagLevels::default();
+        d.observe(&[0,-16,75,221,-32768]);
+        assert_eq!((d.samples,d.peak,d.quiet,d.above_75,d.above_220,d.clipped),(5,32768,2,2,2,1));
+        assert!(d.rms()>14000);
+    }
+
+    #[test]
+    fn speech_during_reply_discards_stale_audio_and_resumes_on_event() {
+        let now = Instant::now();
+        let mut state = NativeBargeIn::default();
+        assert!(!state.speech_started(now));
+        assert!(state.output(now, true));
+        assert!(state.speech_started(now + Duration::from_millis(250)));
+        assert!(!state.output(now + Duration::from_millis(300), true));
+        assert!(!state.speech_started(now + Duration::from_millis(400)));
+        state.resume();
+        assert!(state.output(now + Duration::from_millis(600), true));
+        assert!(state.speech_started(now + Duration::from_millis(750)));
+        assert!(!state.output(now + Duration::from_secs(4), true));
+    }
 }
 
 pub struct Open {
@@ -110,7 +231,11 @@ pub struct Open {
     pub brain: Option<Brain>,
     pub journal: Arc<Journal>,
     pub memory: Option<Arc<crate::memory::Memory>>,
+    pub mic_boost_db: i64,
     pub proxy: Option<Arc<crate::vpn::Proxy>>,
+    pub native_barge_in: bool,
+    pub station_capture_owner: Option<u32>,
+    pub(crate) native_turn: Option<Weak<crate::native_lab::Turn>>,
 }
 
 impl ChatGptSession {
@@ -126,6 +251,10 @@ impl ChatGptSession {
             brain: o.brain,
             pending: Mutex::default(),
             overflow_samples: AtomicUsize::default(),
+            barge_in: o.native_barge_in.then(|| Mutex::new(NativeBargeIn::default())),
+            interrupted: AtomicBool::new(false),
+            station_capture_owner: o.station_capture_owner,
+            native_turn: o.native_turn,
             out_tx: Mutex::new(Some(tx)),
             out_rx: Mutex::new(Some(rx)),
             provider: Mutex::default(),
@@ -134,14 +263,38 @@ impl ChatGptSession {
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
+            latency_trace: NEXT_LATENCY_TRACE.fetch_add(1, Ordering::Relaxed),
+            latency: Mutex::default(),
             proxy: o.proxy,
             last_failure: Mutex::new(None),
         });
+        if s.native_turn.is_some() {
+            s.dialog.enable_native_wait();
+        }
         let me = s.clone();
         rt.spawn(async move { me.run(o.host, o.voice, o.thread, o.instructions, stx).await });
         s
     }
 
+    fn latency_mode(&self) -> &'static str { if self.station_capture_owner.is_some() { "native" } else { "classic" } }
+    fn take_mic_timed(&self) -> Vec<i16> {
+        let (before, after, pcm) = {
+            let mut queue = self.pending.lock().unwrap();
+            let before = queue.len();
+            if self.station_capture_owner.is_some() {
+                jarvis_chatgpt::compact_native_queue(&mut queue);
+            }
+            let pcm = crate::session::take_mic(&mut queue, FEED_MAX);
+            (before, queue.len(), pcm)
+        };
+        let mut d = self.latency.lock().unwrap();
+        d.max_queue = d.max_queue.max(before);
+        d.skipped += before.saturating_sub(after + pcm.len());
+        if self.station_capture_owner.is_some() {
+            d.sent_levels.observe(&pcm);
+        }
+        pcm
+    }
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.wake.notify_one();
@@ -161,7 +314,7 @@ impl ChatGptSession {
         let t0 = Instant::now();
         let open = async {
             let left = Duration::from_secs(42).saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
-            let response = n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions}), left).await?;
+            let response = n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions, "station_capture_owner": self.station_capture_owner, "latency_trace": self.latency_trace}), left).await?;
             if let Some(model) = response["requested_model"].as_str() {
                 log::info!("ChatGPT: запрошена модель {model} (фактическую подтверждает событие сессии)");
             }
@@ -180,8 +333,15 @@ impl ChatGptSession {
             ));
         }
         let ok = res.is_ok();
+        let native = self.station_capture_owner.is_some();
         if ok {
-            let queued_samples = self.pending.lock().unwrap().len();
+            let queued_samples = {
+                let pending = self.pending.lock().unwrap();
+                let mut d = self.latency.lock().unwrap();
+                d.max_queue = d.max_queue.max(pending.len());
+                pending.len()
+            };
+            log::info!(target:"jarvis::native_status", "voice_latency trace={} mode={} stage=ready elapsed_ms={} core_queue_ms={}", self.latency_trace, self.latency_mode(), self.created.elapsed().as_millis(), queued_samples/16);
             log::info!(
                 "ChatGPT: разговор готов за {:.2} с, в очереди микрофона {:.2} с",
                 self.created.elapsed().as_secs_f64(),
@@ -198,7 +358,7 @@ impl ChatGptSession {
                 if self.cancelled.load(Ordering::SeqCst) {
                     break;
                 }
-                let pcm = take_mic(&mut self.pending.lock().unwrap(), FEED_MAX);
+                let pcm = self.take_mic_timed();
                 if pcm.is_empty() {
                     break;
                 }
@@ -217,8 +377,8 @@ impl ChatGptSession {
                 _ = tick.tick() => {}
             }
             // До 200 мс за такт, чтобы накопленный звук быстро дошёл до плагина.
-            // Длинные тихие паузы сокращаем до отправки. Темп RTP задаёт плагин.
-            let pcm = take_mic(&mut self.pending.lock().unwrap(), FEED_MAX);
+            // Темп RTP задаёт плагин; сокращение тишины выполняется только для Native.
+            let pcm = self.take_mic_timed();
             if pcm.is_empty() {
                 continue;
             }
@@ -227,6 +387,13 @@ impl ChatGptSession {
                 break;
             }
         }
+        { let d = self.latency.lock().unwrap();
+          log::info!(target:"jarvis::native_status", "voice_latency trace={} mode={} stage=core_summary max_queue_ms={} trimmed_ms={}",self.latency_trace,self.latency_mode(),d.max_queue/16,d.skipped/16);
+          if native {
+              d.mic_levels.report(self.latency_trace,self.created.elapsed().as_millis(),"mic_core_level");
+              d.sent_levels.report(self.latency_trace,self.created.elapsed().as_millis(),"mic_sent_level");
+              log::info!(target:"jarvis::native_status","voice_latency trace={} mode=native stage=output_summary elapsed_ms={} received_samples={} blocked_samples={} enqueued_samples={} dropped_samples={} bot_fragments={} bot_chars={}",self.latency_trace,self.created.elapsed().as_millis(),d.out_received,d.out_blocked,d.out_enqueued,d.out_full,d.bot_fragments,d.bot_chars);
+          } }
         self.out_tx.lock().unwrap().take(); // канал голоса закрывается — движок поймёт, что разговор оборвался
         SESSIONS.lock().unwrap().remove(&self.id);
         let _ = n.request("voice.close", json!({"id": self.id}), Duration::from_secs(1)).await;
@@ -280,17 +447,46 @@ impl ChatGptSession {
 }
 
 impl Session for ChatGptSession {
+    fn interrupted(&self) -> bool {
+        self.interrupted.swap(false, Ordering::AcqRel)
+    }
+
     fn feed(&self, pcm: &[i16]) {
-        if !self.first_audio.load(Ordering::Relaxed)
-            && pcm.chunks(320).any(|frame| frame.iter().filter(|v| v.unsigned_abs() > 220).count() >= 24)
-        {
-            *self.last_input.lock().unwrap() = Some(Instant::now());
+        if self.station_capture_owner.is_some() {
+            let mut d = self.latency.lock().unwrap();
+            d.mic_levels.observe(pcm);
+            let now=Instant::now();
+            let at=*d.mic_report_at.get_or_insert(now);
+            if now.duration_since(at)>=Duration::from_secs(1) {
+                let elapsed=self.created.elapsed().as_millis();
+                d.mic_levels.report(self.latency_trace,elapsed,"mic_core_level");
+                d.sent_levels.report(self.latency_trace,elapsed,"mic_sent_level");
+                log::info!(target:"jarvis::native_status","voice_latency trace={} mode=native stage=output_counters elapsed_ms={elapsed} received_samples={} blocked_samples={} enqueued_samples={} dropped_samples={} bot_fragments={} bot_chars={}",self.latency_trace,d.out_received,d.out_blocked,d.out_enqueued,d.out_full,d.bot_fragments,d.bot_chars);
+                d.mic_levels=DiagLevels::default();
+                d.sent_levels=DiagLevels::default();
+                d.mic_report_at=Some(now);
+            }
+        }
+        if pcm.chunks(320).any(|frame| frame.iter().filter(|v| v.unsigned_abs() > 220).count() >= 24) {
+            let now=Instant::now();
+            self.latency.lock().unwrap().last_local_activity=Some(now);
+            if !self.first_audio.load(Ordering::Relaxed) { *self.last_input.lock().unwrap()=Some(now); }
         }
         let mut pending = self.pending.lock().unwrap();
         let previous = pending.len();
         queue_mic(&mut pending, pcm);
         let dropped = pcm.len() - (pending.len() - previous);
         if dropped > 0 { self.overflow_samples.fetch_add(dropped, Ordering::Relaxed); }
+    }
+    fn playback_dispatched(&self) {
+        let mut d=self.latency.lock().unwrap();
+        let now=Instant::now();
+        let onset=d.last_playback_voice.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_millis(700));
+        d.last_playback_voice=Some(now);
+        if onset {
+            d.playback_onset+=1;
+            log::info!(target:"jarvis::native_status", "voice_latency trace={} mode={} onset={} stage=playback_dispatch elapsed_ms={} since_vad_ms={:?} core_to_player_ms={:?}",self.latency_trace,self.latency_mode(),d.playback_onset,self.created.elapsed().as_millis(),d.vad_stop.map(|t|t.elapsed().as_millis()),d.first_output.map(|t|t.elapsed().as_millis()));
+        }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.out_rx.lock().unwrap().take()
@@ -343,14 +539,61 @@ pub fn module_voice_event(p: Value) {
         return;
     }
     let text = value.as_str().unwrap_or("");
+    if s.station_capture_owner.is_some() && matches!(kind,"speech_started"|"speech_stopped"|"response_started"|"response_finished"|"output_started"|"input_transcript_complete"|"native_result_failed"|"closed") {
+        log::info!(target:"jarvis::native_status","voice_latency trace={} mode=native stage=core_event elapsed_ms={} kind={kind}",s.latency_trace,s.created.elapsed().as_millis());
+    }
     match kind {
-        "speech_started" => s.dialog.heard_input(Instant::now()),
+        "speech_started" => {
+            let now = Instant::now();
+            s.dialog.heard_input(now);
+            s.dialog.native_speech(true);
+            if let Some(turn) = s.native_turn.as_ref().and_then(Weak::upgrade) {
+                turn.listening();
+            }
+            if s.barge_in.as_ref().is_some_and(|state| state.lock().unwrap().speech_started(now)) {
+                log::info!(target:"jarvis::native_status","voice_latency trace={} mode=native stage=barge_hold elapsed_ms={} reason=provider_speech_started",s.latency_trace,s.created.elapsed().as_millis());
+                s.interrupted.store(true, Ordering::Release);
+            }
+        }
         "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
             *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
             s.dialog.on_user_final(text)
         }
+        "speech_stopped" => {
+            { let mut d=s.latency.lock().unwrap();
+              d.turn+=1; d.vad_stop=Some(Instant::now());
+              log::info!(target:"jarvis::native_status", "voice_latency trace={} mode={} turn={} stage=vad_stop elapsed_ms={} local_activity_age_ms={:?} core_trimmed_ms={} core_max_queue_ms={}",s.latency_trace,s.latency_mode(),d.turn,s.created.elapsed().as_millis(),d.last_local_activity.map(|t|t.elapsed().as_millis()),d.skipped/16,d.max_queue/16); }
+            s.dialog.native_speech(false);
+            if let Some(turn) = s.native_turn.as_ref().and_then(Weak::upgrade) {
+                turn.thinking();
+            }
+        }
+        "native_mic_uplink" => {
+            if let Some(turn) = s.native_turn.as_ref().and_then(Weak::upgrade)
+                && let (Some(packets), Some(samples), Some(padding)) =
+                    (value[0].as_u64(), value[1].as_u64(), value[2].as_u64())
+            {
+                turn.microphone(packets, samples, padding);
+            }
+        }
+        "response_started" => s.dialog.native_response(true),
+        "response_finished" => s.dialog.native_response(false),
+        "native_result_failed" => s.dialog.native_result_failed(),
+        "output_started" => {
+            s.dialog.native_output_started();
+            if let Some(state) = &s.barge_in {
+                let mut state=state.lock().unwrap();
+                if state.hold { log::info!(target:"jarvis::native_status","voice_latency trace={} mode=native stage=barge_resume elapsed_ms={} reason=provider_output_started",s.latency_trace,s.created.elapsed().as_millis()); }
+                state.resume();
+            }
+        }
+        "input_transcript_complete" => {
+            let d=s.latency.lock().unwrap();
+            log::info!(target:"jarvis::native_status", "voice_latency trace={} mode={} stage=input_transcript elapsed_ms={} local_activity_age_ms={:?} core_trimmed_ms={} core_max_queue_ms={}",s.latency_trace,s.latency_mode(),s.created.elapsed().as_millis(),d.last_local_activity.map(|t|t.elapsed().as_millis()),d.skipped/16,d.max_queue/16);
+        }
         "user" => s.dialog.on_user(text),
         "bot" => {
+            if s.station_capture_owner.is_some() { let mut d=s.latency.lock().unwrap(); d.bot_fragments+=1; d.bot_chars+=text.chars().count() as u64; }
             {
                 let mut turn = s.turn.lock().unwrap();
                 if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
@@ -418,9 +661,32 @@ pub fn module_voice_event(p: Value) {
             if data.len() % 2 != 0 {
                 return;
             }
-            let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+            let pcm: Vec<i16> = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+            let voiced=crate::engine::loud(&pcm);
+            let blocked=s.barge_in.as_ref().is_some_and(|state| !state.lock().unwrap().output(Instant::now(), voiced));
+            if s.station_capture_owner.is_some() {
+                let mut d=s.latency.lock().unwrap();
+                d.out_received+=pcm.len() as u64;
+                if blocked { d.out_blocked+=pcm.len() as u64; }
+
+            }
+            if blocked { return; }
             if let Some(tx) = s.out_tx.lock().unwrap().as_ref() {
-                let _ = tx.try_send(pcm);
+                let mut d=s.latency.lock().unwrap();
+                let samples=pcm.len() as u64;
+                let sent=tx.try_send(pcm).is_ok();
+                if s.station_capture_owner.is_some() {
+                    if sent { d.out_enqueued+=samples; } else { d.out_full+=samples; }
+                }
+                if sent && voiced {
+                    let now=Instant::now();
+                    let onset=d.last_pcm_voice.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_millis(700));
+                    d.last_pcm_voice=Some(now);
+                    if onset {
+                        d.pcm_onset+=1; d.first_output=Some(now);
+                        log::info!(target:"jarvis::native_status", "voice_latency trace={} mode={} onset={} stage=core_pcm elapsed_ms={} since_vad_ms={:?}",s.latency_trace,s.latency_mode(),d.pcm_onset,s.created.elapsed().as_millis(),d.vad_stop.map(|t|t.elapsed().as_millis()));
+                    }
+                }
             }
         }
         _ => {}
@@ -439,7 +705,11 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let session = s.clone();
     drop(s);
     let t0 = Instant::now();
-    let r = match tokio::time::timeout(Duration::from_secs(45), brain(full_task)).await {
+    if session.native_turn.is_some() {
+        log::info!(target: "jarvis::native_status", "native_brain_started");
+    }
+    let limit = if session.native_turn.is_some() { 75 } else { 45 };
+    let r = match tokio::time::timeout(Duration::from_secs(limit), brain(full_task)).await {
         Ok(Ok(reply)) => {
             if reply.close_dialog
                 && !crate::music::wants_keep_talking(&user_text)
@@ -452,8 +722,11 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
             Ok(Value::String(reply.text))
         }
         Ok(Err(e)) => Err(e),
-        Err(_) => Err("бэкенд не ответил за 45 с".into()),
+        Err(_) => Err(format!("бэкенд не ответил за {limit} с")),
     };
+    if session.native_turn.is_some() {
+        log::info!(target: "jarvis::native_status", "native_brain_finished ok={} elapsed_ms={}", r.is_ok(), t0.elapsed().as_millis());
+    }
     match &r {
         Ok(_) => log::info!("бэкенд ответил за {:.2} с", t0.elapsed().as_secs_f64()),
         Err(e) => log::info!("бэкенд: {e} ({:.2} с)", t0.elapsed().as_secs_f64()),
@@ -466,7 +739,8 @@ pub async fn warm_loop(host: Arc<Host>, store: crate::settings::Store) {
     tokio::time::sleep(Duration::from_secs(5)).await; // плагины ещё запускаются
     loop {
         if !store.is_night()
-            && store.with(|s| s.active_profile_ref().is_some_and(|p| p.engine == "chatgpt") && signed_in(&s.chatgpt))
+            && store.with(|s| s.voice_mode != crate::voice_mode::VoiceMode::AliceOnly
+                && s.active_profile_ref().is_some_and(|p| p.engine == "chatgpt") && signed_in(&s.chatgpt))
             && let Ok(n) = host.provider("chatgpt")
         {
             let _ = n.request("voice.warm", Value::Null, Duration::from_secs(5)).await;
@@ -607,7 +881,11 @@ mod tests {
                     brain: None,
                     journal: std::sync::Arc::new(super::Journal::default()),
                     memory: None,
+                    mic_boost_db: 0,
                     proxy: None,
+                    native_barge_in: false,
+                    station_capture_owner: None,
+                    native_turn: None,
                 },
             );
             super::Session::feed(&*s, &vec![50i16; 16_000]);

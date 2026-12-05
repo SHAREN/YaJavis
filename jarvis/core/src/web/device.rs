@@ -9,6 +9,7 @@ use crate::wake_profiles::{TUNED_MODEL, TUNED_PREV};
 #[derive(Default,Deserialize)]#[serde(default)]
 pub struct Preview{#[serde(alias="Mode")]mode:String,#[serde(alias="Color")]color:String,#[serde(alias="Brightness")]brightness:i64,#[serde(alias="Seconds")]seconds:f64,#[serde(alias="Style")]style:String}
 pub async fn leds(State(app):State<App>,Json(input):Json<Preview>)->Response{
+    let Ok(_voice) = app.engine.begin_voice() else { return bad(crate::voice_mode::ALICE_ONLY); };
     if !app.engine.leds.available(){return bad("у этой колонки нет подсветки, которой может управлять Джарвис");}
     let mode=match input.mode.as_str(){"off"=>{app.engine.leds.set(Mode::Off);return ok();},"listening"=>Mode::Listening,"thinking"=>Mode::Thinking,"speaking"=>Mode::Speaking,"alarm"=>Mode::Alarm,"error"=>Mode::Error,"bluetooth"=>Mode::Bluetooth,_=>return bad("неизвестный режим")};
     let palette=app.store.with(|s|s.led_for());

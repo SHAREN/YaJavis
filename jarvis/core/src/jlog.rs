@@ -5,8 +5,14 @@ use std::{
     io::Write,
     sync::{OnceLock, RwLock},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static TZ: OnceLock<RwLock<jiff::tz::TimeZone>> = OnceLock::new();
+static PRIVATE_VOICE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_private_voice(enabled: bool) {
+    PRIVATE_VOICE.store(enabled, Ordering::Release);
+}
 
 fn tz() -> &'static RwLock<jiff::tz::TimeZone> {
     TZ.get_or_init(|| RwLock::new(jiff::tz::TimeZone::UTC))
@@ -23,6 +29,7 @@ struct Logger;
 impl log::Log for Logger {
     fn enabled(&self, m: &log::Metadata) -> bool {
         m.level() <= log::Level::Info && m.target().starts_with("jarvis")
+            && (!PRIVATE_VOICE.load(Ordering::Acquire) || m.target() == "jarvis::native_status")
     }
 
     fn log(&self, r: &log::Record) {

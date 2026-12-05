@@ -37,6 +37,7 @@ pub enum FailureKind {
     BillingRequired,
     ModelUnavailable,
     VpnBlocked,
+    RtcConnect,
     NetworkError,
     StreamDropped,
     AudioError,
@@ -54,6 +55,7 @@ impl FailureKind {
             FailureKind::BillingRequired => "billing_required",
             FailureKind::ModelUnavailable => "model_unavailable",
             FailureKind::VpnBlocked => "vpn_blocked",
+            FailureKind::RtcConnect => "rtc_connect",
             FailureKind::NetworkError => "network_error",
             FailureKind::StreamDropped => "stream_dropped",
             FailureKind::AudioError => "audio_error",
@@ -80,6 +82,11 @@ pub struct VoiceFailure {
 impl VoiceFailure {
     pub fn code(&self) -> &'static str {
         self.kind.code()
+    }
+
+    /// Applies to all failure stages; expected stops and queued new turns never speak.
+    pub fn should_announce(&self, queued: bool) -> bool {
+        !self.expected && !queued
     }
 
     pub fn cooldown_key(&self) -> String {
@@ -182,6 +189,9 @@ impl VoiceFailure {
             }
             FailureKind::VpnBlocked => {
                 format!("Проблема подключения к {svc} через ВПН. Проверьте ВПН в настройках.")
+            }
+            FailureKind::RtcConnect => {
+                format!("Сервис {svc} ответил, но голосовое соединение не установилось. Попробуйте ещё раз.")
             }
             FailureKind::NetworkError => {
                 format!("Не удаётся связаться с {svc}. Возможно, проблема с интернетом или ВПН.")
@@ -460,7 +470,7 @@ pub fn classify(
     vpn_blocked: bool,
 ) -> VoiceFailure {
     let detail = sanitize_detail(raw);
-    let lower = detail.to_ascii_lowercase();
+    let lower = detail.to_lowercase();
     let retry_after_s = extract_retry_seconds(&detail);
     let prov = provider.to_string();
 
@@ -495,6 +505,10 @@ pub fn classify(
         return mk(Stage::Vpn, FailureKind::VpnBlocked, None, "Проверьте ссылку VLESS и статус плагина VPN в «Подключениях».", true);
     }
 
+    if provider == "chatgpt" && stage == Stage::Connect && lower.starts_with("[rtc_ice_dtls]") {
+        return mk(stage, FailureKind::RtcConnect, None, "Сигнализация завершена, проверьте ICE/DTLS и TCP/UDP маршрут голосового канала.", true);
+    }
+
     // 402 / нулевой баланс / нулевая квота (limit: 0)
     if contains_http(&lower, "402")
         || lower.contains("limit: 0")
@@ -517,6 +531,7 @@ pub fn classify(
         || lower.contains("не продлить вход")
         || lower.contains("unauthorized")
         || lower.contains("invalid_grant")
+        || (provider == "chatgpt" && (lower.contains("нужно заново войти в аккаунт chatgpt") || lower.contains("нет доступного входа chatgpt")))
     {
         return mk(Stage::Auth, FailureKind::AuthInvalid, None, "Проверьте API-ключ или выполните вход заново в «Подключениях».", false);
     }
@@ -531,6 +546,7 @@ pub fn classify(
         || lower.contains("ограничил голосовые звонки")
         || lower.contains("исчерпан")
         || lower.contains("лимит")
+        || (provider == "chatgpt" && lower.contains("ограничение chatgpt"))
         || (ws_code == Some(1011) && (lower.contains("exceeded") || lower.contains("limit") || lower.contains("quota") || lower.is_empty()));
 
     if is_quota {
@@ -578,6 +594,7 @@ pub fn classify(
         || lower.contains("location is not supported")
         || lower.contains("region")
         || lower.contains("access denied")
+        || (provider == "chatgpt" && lower.contains("аккаунту недоступен этот сервис chatgpt"))
     {
         return mk(Stage::Auth, FailureKind::AccessDenied, None, "Проверьте права аккаунта, регион и маршрут VPN в «Подключениях».", false);
     }
@@ -613,6 +630,28 @@ pub fn classify(
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_fallback_all_failure_stages_and_account_errors() {
+        let cases = [
+            (Stage::Connect, "Ограничение ChatGPT: выберите другой аккаунт или повторите позже", false, FailureKind::QuotaUnknown),
+            (Stage::Connect, "Ограничение ChatGPT: повторите позже [retry=35s]", false, FailureKind::QuotaMinute),
+            (Stage::Connect, "Нужно заново войти в аккаунт ChatGPT", false, FailureKind::AuthInvalid),
+            (Stage::Connect, "Аккаунту недоступен этот сервис ChatGPT", false, FailureKind::AccessDenied),
+            (Stage::Connect, "VPN применяет настройки", true, FailureKind::VpnBlocked),
+            (Stage::Connect, "Провайдер не ответил вовремя", false, FailureKind::NetworkError),
+            (Stage::Stream, "Голосовое соединение неожиданно закрылось", false, FailureKind::StreamDropped),
+            (Stage::Audio, "Ошибка звука", false, FailureKind::AudioError),
+            (Stage::Config, "Нет настройки", false, FailureKind::MissingConfig),
+        ];
+        for (stage, raw, blocked, expected) in cases {
+            let mut f = classify("chatgpt", stage, raw, None, blocked);
+            assert_eq!(f.kind, expected, "{raw}");
+            assert!(f.should_announce(false));
+            assert!(!f.should_announce(true));
+            f.expected = true;
+            assert!(!f.should_announce(false));
+        }
+    }
     #[test]
     fn classifies_quota_auth_vpn_and_network_accurately() {
         let tz = TimeZone::get("Europe/Moscow").unwrap();
@@ -671,6 +710,12 @@ mod tests {
 
         let stream = classify("chatgpt", Stage::Stream, "Канал ChatGPT закрылся", None, false);
         assert_eq!(stream.kind, FailureKind::StreamDropped);
+
+        let rtc = classify("chatgpt", Stage::Connect, "[rtc_ice_dtls] Голосовой канал ChatGPT не установился", None, false);
+        assert_eq!(rtc.kind, FailureKind::RtcConnect);
+        assert!(rtc.alice_phrase(&tz).contains("голосовое соединение не установилось"));
+        let socks = classify("chatgpt", Stage::Connect, "ошибка VPN-прокси: не удалось открыть TCP ICE через SOCKS", None, false);
+        assert_eq!(socks.kind, FailureKind::VpnBlocked);
 
         let audio = classify("gemini", Stage::Audio, "aplay failed", None, false);
         assert_eq!(audio.kind, FailureKind::AudioError);

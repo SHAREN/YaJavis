@@ -23,6 +23,10 @@ re!(STOP, concat!(
     r"^(?:(?:джарвис|эй|ну|так|все|спасибо|пожалуйста)\s+)*(?:стоп|stop|хватит|замолчи|заткнись|остановись|отбой|тихо|умолкни|прекрати|достаточно|пока|",
     r"(?:закрой|закончи|заверши|выключи)\s+(?:чат|разговор|диалог)|на этом все|можешь идти|свободен)(?:\s+(?:джарвис|уже|все|пожалуйста|спасибо))*$"
 ));
+re!(NATIVE_TRANSCRIPT_STOP, concat!(
+    r"^угу\s+(?:(?:джарвис|эй|ну|так|все|спасибо|пожалуйста)\s+)*(?:стоп|stop|хватит)",
+    r"(?:\s+(?:джарвис|уже|все|пожалуйста|спасибо))*$"
+));
 re!(STOP_ALL, r"(?:^|\s)(?:стоп|stop|остановись|прекрати)(?:\s|$)");
 re!(HOME_WORDS, r"(свет|ламп|люстр|лент|торшер|пылесос|пылик|робот|кондиц|кондей|кондер|розетк|увлажнит|очистит|чайник|телевизор|яркост|сценари|штор|занавес|обогрев|вентилятор|температур)");
 re!(HOME_VERBS, format!(
@@ -153,6 +157,13 @@ pub fn norm_text(s: &str) -> String {
 
 pub fn is_stop(text: &str) -> bool {
     STOP.is_match(&norm_text(text))
+}
+
+/// Native-turn transcript fallback: accept one leading «угу» only when the
+/// remaining utterance is already an anchored stop phrase. Keep the general
+/// fast-command grammar unchanged.
+pub(crate) fn native_transcript_stop(text: &str) -> bool {
+    NATIVE_TRANSCRIPT_STOP.is_match(&norm_text(text))
 }
 
 /// Фразы, которые могут остановить музыку, если разговор не идёт.
@@ -366,6 +377,30 @@ mod tests {
         assert!(alice_skill("расскажи анекдот").is_none());
         assert_eq!(home_command_local("Джарвис, выключи свет на кухне").as_deref(), Some("выключи свет на кухне"));
         assert!(home_command_local("сделай лампу синей").is_some());
+    }
+
+    #[test]
+    fn native_transcript_stop_accepts_one_leading_ack_for_anchored_stops_only() {
+        for phrase in ["Угу. Так. Стоп", "Угу, стоп", "Угу, stop", "Угу, хватит"] {
+            assert!(native_transcript_stop(phrase), "{phrase}");
+        }
+
+        for phrase in [
+            "стоп",
+            "угу",
+            "после угу стоп",
+            "угу угу стоп",
+            "угу, не стоп",
+            "угу, стоп потом",
+            "угу, стоп музыку",
+            "угу, стопка",
+            "угу, замолчи",
+        ] {
+            assert!(!native_transcript_stop(phrase), "{phrase}");
+        }
+
+        assert!(is_stop("стоп"));
+        assert!(!is_stop("угу, стоп"));
     }
 
     #[test]

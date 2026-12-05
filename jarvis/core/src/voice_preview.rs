@@ -349,14 +349,17 @@ impl Sample {
 impl Engine {
     /// Returns true when the sample was played from disk.
     pub(crate) async fn preview(self: Arc<Self>, request: Request) -> Result<bool, String> {
+        let voice = self.begin_voice()?;
         let use_cache = !request.no_cache;
         let profile = request.profile()?;
         let seq = self.previews.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.previews.begin(seq, &profile.engine, &profile.voice);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let engine = self.clone();
-        let result =
-            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache))
+        let result = tokio::task::spawn_blocking(move || {
+            let _voice = voice;
+            engine.preview_blocking(profile, seq, epoch, use_cache)
+        })
                 .await
                 .map_err(|_| "Проверка голоса прервана".to_string())?;
         self.previews.finish(seq, &result);
@@ -490,6 +493,10 @@ impl Engine {
                     brain: None,
                     journal,
                     memory: None,
+                    mic_boost_db: 0,
+                    native_barge_in: false,
+                    station_capture_owner: None,
+                    native_turn: None,
                     proxy: Some(self.proxy.clone()),
                 },
             ),

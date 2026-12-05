@@ -9,7 +9,7 @@ use crate::{
     led::{Leds, Mode},
     plugins::Host,
     rules,
-    session::Session,
+    session::{Session, NativePhase, NativeDecision},
     settings::{Profile, Settings, Store},
     tools::Tools,
     wake::Listener,
@@ -78,6 +78,14 @@ fn session_stuck_silent(
         return true;
     }
     since_last_voice.unwrap_or(since_ready) >= MAX_SILENT_SESSION
+}
+
+fn should_check_false_trigger_guard(
+    guard_enabled: bool,
+    by_word: bool,
+    checked: i64,
+) -> bool {
+    guard_enabled && by_word && checked == 0
 }
 
 /// Перебивать ответ словом активации только когда колонка реально говорит, после окна сходимости VQE AEC
@@ -300,6 +308,9 @@ impl EchoWindow {
 }
 
 pub struct Engine {
+    voice_gate: crate::voice_mode::VoiceGate,
+    pub(crate) native_lab_port: std::sync::atomic::AtomicU16,
+    native_turn: Mutex<Option<Arc<crate::native_lab::Turn>>>,
     pub store: Store,
     pub host: Arc<Host>,
     pub proxy: Arc<crate::vpn::Proxy>,
@@ -564,6 +575,43 @@ fn command_settled_ex(
     command_settled(schedule, is_stop, since, quiet_for)
 }
 
+fn native_transcript_stop_ready(
+    user_finalized: bool,
+    since: Duration,
+    local_quiet_for: Option<Duration>,
+) -> bool {
+    user_finalized
+        || (since >= Duration::from_millis(350)
+            && local_quiet_for.is_some_and(|quiet| quiet >= Duration::from_millis(350)))
+}
+
+fn native_transcript_local_quiet_for(
+    last_loud: Option<Instant>,
+    opening_at: Instant,
+    now: Instant,
+) -> Duration {
+    let quiet_since = last_loud
+        .filter(|last_loud| *last_loud >= opening_at)
+        .unwrap_or(opening_at);
+    now.saturating_duration_since(quiet_since)
+        .min(Duration::from_millis(350))
+}
+
+#[derive(Clone, Copy)]
+enum NativeStopSource {
+    StockModel,
+    Transcript,
+}
+
+impl NativeStopSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::StockModel => "stock_model",
+            Self::Transcript => "transcript",
+        }
+    }
+}
+
 const SAY_CACHE_BUDGET: u64 = 4 << 20;
 const SAY_CACHE_MAX_CHARS: usize = 80;
 const SAY_CACHE_MIN_MS: u128 = 150;
@@ -788,6 +836,10 @@ pub fn profile_missing(host: &Host, s: &Settings, p: &Profile) -> String {
     String::new()
 }
 
+pub(crate) fn native_profile(profile: &Profile) -> bool {
+    crate::voice_mode::native_profile(profile)
+}
+
 pub struct WakeRecording(Arc<Engine>);
 
 impl Drop for WakeRecording {
@@ -798,6 +850,57 @@ impl Drop for WakeRecording {
 }
 
 impl Engine {
+    pub(crate) async fn native_lab_check(&self) -> Result<&'static str, String> {
+        let port = self.native_lab_port.load(Ordering::Acquire);
+        if port == 0 {
+            return Err(crate::native_lab::REQUIRES_LAB.into());
+        }
+        let backend = crate::native_lab::bridge_backend(port).await
+            .ok_or("Испытательный Quasar Bridge не подтвердил протокол нативного режима")?;
+        if !crate::native_lab::supported_station() || !crate::voice_mode::stock_activation_supported() {
+            return Err("Эта прошивка или штатное слово активации пока не поддерживается стендом".into());
+        }
+        if !self.mic.online() || jarvis_station::lite_capture::owner().is_none() {
+            return Err("Штатный микрофонный тракт недоступен. Проверьте кнопку микрофона на колонке".into());
+        }
+        let settings = self.store.get();
+        let profile = settings.active_profile();
+        if !native_profile(&profile) {
+            return Err("Выберите в профиле провайдера с двусторонним голосом".into());
+        }
+        let missing = profile_missing(&self.host, &settings, &profile);
+        if missing.is_empty() { Ok(backend) } else { Err(missing) }
+    }
+
+    pub(crate) fn begin_voice(&self) -> Result<crate::voice_mode::VoiceUse, &'static str> {
+        self.voice_gate.enter(&self.store)
+    }
+
+    pub(crate) fn switch_voice_mode(&self, mode: crate::voice_mode::VoiceMode) -> std::io::Result<()> {
+        self.voice_gate.switch(
+            &self.store,
+            mode,
+            || {
+                self.talking() || self.player.playing()
+                    || self.training_until.lock().unwrap().is_some_and(|until| until > Instant::now())
+            },
+            || {
+                crate::jlog::set_private_voice(crate::native_lab::supported_station() || mode == crate::voice_mode::VoiceMode::NativeReplacement);
+                let mut st = self.st.lock().unwrap();
+                st.ring.clear();
+                st.hold.clear();
+                st.input_at = None;
+                st.last_loud = None;
+                self.reset_wake.store(true, Ordering::Release);
+                drop(st);
+                if let Some(cmds) = self.cmds.get() {
+                    cmds.suspend();
+                }
+                self.leds.set(Mode::Off);
+            },
+        )
+    }
+
     pub fn recording_word(self: &Arc<Self>) -> WakeRecording {
         self.recording_word.store(true, Ordering::Release);
         WakeRecording(self.clone())
@@ -834,7 +937,8 @@ impl Engine {
             wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), error_speaking: AtomicBool::new(false),
-            initial_audio: Mutex::default(),
+            initial_audio: Mutex::default(), voice_gate: Default::default(),
+            native_turn: Mutex::default(), native_lab_port: Default::default(),
             noise: Mutex::new(jarvis_dsp::audio::AmbientNoise::new()),
             smart_gain_bits: AtomicU64::new(1.0f64.to_bits()),
             input_bg_bits: AtomicU32::new(24.0f32.to_bits()),
@@ -958,9 +1062,16 @@ impl Engine {
         let w = Arc::downgrade(self);
         if let Some(c) = crate::cmdspot::CmdSpotter::new(
             &self.data,
-            Arc::new(move |p: String| {
+            Arc::new(move |p: String, scope: crate::cmdspot::Scope| {
                 if let Some(e) = w.upgrade() {
-                    e.on_command(&p);
+                    match scope {
+                        crate::cmdspot::Scope::Classic => e.on_command(&p),
+                        crate::cmdspot::Scope::Native(turn) => {
+                            if crate::cmdspot::stock_stop_phrase(&p) && let Some(turn) = turn.upgrade() {
+                                e.on_native_stop(&turn, NativeStopSource::StockModel);
+                            }
+                        }
+                    }
                 }
             }),
         ) {
@@ -1030,9 +1141,28 @@ impl Engine {
                 let (_, rx) = e.mic.subscribe(256);
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
+                let mut diag_turn: Option<std::sync::Weak<crate::native_lab::Turn>> = None;
+                let mut diag_raw = crate::chatgpt::DiagLevels::default();
+                let mut diag_start = Instant::now();
+                let mut diag_at = diag_start;
+                let mut diag_frames=0u64;
+                let mut diag_heard=0u64;
                 for raw in rx {
-                    let training_enabled = e.host.wake_training();
-                    if let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
+                    let Ok(_frame) = e.voice_gate.input(&e.store) else {
+                        batch.reset();
+                        activity = InputActivity::default();
+                        continue;
+                    };
+                    let native = e.store.with(|s| s.voice_mode) == crate::voice_mode::VoiceMode::NativeReplacement;
+                    let active_native = if native {
+                        let turn = e.native_turn.lock().unwrap().clone();
+                        let Some(turn) = turn else { continue };
+                        if !turn.capture_live() { continue; }
+                        turn.observe_audio();
+                        Some(turn)
+                    } else { None };
+                    let training_enabled = !native && e.host.wake_training();
+                    if !native && let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
                     let (live, busy, muted_input, input) = {
                         let mut st = e.st.lock().unwrap();
                         if st.ring.capacity() < 3 * RATE + RATE / 25 {
@@ -1056,11 +1186,31 @@ impl Engine {
                         }
                         // Эхо своего голоса уже вычел Yandex VQE: его опорный сигнал — петля с выхода
                         // на динамик (hw:0,0), куда идёт и наш aplay. Микрофон приходит уже чистым.
-                        (st.live.clone(), st.busy, st.echo.muted(Instant::now()), raw.clone())
+                        (st.live.clone(), st.busy, !native && st.echo.muted(Instant::now()), raw.clone())
                     };
                     let boost_db = e.store.mic_boost_db();
                     let heard = !muted_input && activity.observe(&input, busy, boost_db);
                     e.input_bg_bits.store(activity.background().to_bits(), Ordering::Relaxed);
+                    if let Some(turn) = &active_native {
+                        let now=Instant::now();
+                        let weak=Arc::downgrade(turn);
+                        if !diag_turn.as_ref().is_some_and(|old|old.ptr_eq(&weak)) {
+                            diag_turn=Some(weak);
+                            diag_start=now; diag_at=now; diag_frames=0; diag_heard=0;
+                            diag_raw=crate::chatgpt::DiagLevels::default();
+                            log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=mic_capture_start elapsed_ms=0 boost_db={boost_db}");
+                        }
+                        diag_raw.observe(&raw);
+                        diag_frames+=1;
+                        diag_heard+=u64::from(heard);
+                        if now.duration_since(diag_at)>=Duration::from_secs(1) {
+                            let elapsed=now.duration_since(diag_start).as_millis();
+                            diag_raw.report(0,elapsed,"mic_raw_level");
+                            log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=mic_local_vad elapsed_ms={elapsed} frames={diag_frames} heard_frames={diag_heard} background={} boost_db={boost_db}",activity.background() as u64);
+                            diag_raw=crate::chatgpt::DiagLevels::default();
+                            diag_at=now; diag_frames=0; diag_heard=0;
+                        }
+                    } else { diag_turn=None; }
                     if heard {
                         let now = Instant::now();
                         e.st.lock().unwrap().input_at = Some(now);
@@ -1068,11 +1218,18 @@ impl Engine {
                             session.dialog().heard_input(now);
                         }
                     }
-                    if busy || live.is_some() {
+                    if !native && (busy || live.is_some()) {
                         e.leds.hear(peak(&raw) / 9000.0);
                     }
                     if let Some(c) = e.cmds.get() {
-                        let offline_home = e.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
+                        if let Some(turn) = &active_native {
+                            // Reuse the VQE mono stream used by Live; never open a second microphone.
+                            let owner = e.native_turn.lock().unwrap();
+                            if owner.as_ref().is_some_and(|active| Arc::ptr_eq(active, turn)) {
+                                c.feed_native(&raw, turn);
+                            }
+                        } else if !native {
+                            let offline_home = e.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
                         if busy
                             || live.is_some()
                             || e.music_playing()
@@ -1085,11 +1242,12 @@ impl Engine {
                         } else {
                             c.idle();
                         }
+                        }
                     }
                     if e.reset_wake.swap(false, Ordering::Relaxed) {
                         det.reset();
                     }
-                    let enabled = e.store.wake_enabled() && !e.recording_word.load(Ordering::Acquire);
+                    let enabled = !native && e.store.wake_enabled() && !e.recording_word.load(Ordering::Acquire);
                     let ready = e.listener.ready.load(Ordering::Relaxed);
                     let hit = ready && enabled && det.feed(&raw); // поток признаков непрерывный, и во время разговора
                     let prob = det.last_prob();
@@ -1115,7 +1273,9 @@ impl Engine {
                             let limit = e.store.train_limit_mb();
                             let discard = busy || live.is_some() || e.saying.load(Ordering::Relaxed) || e.player.playing() || !ready || !enabled;
                             if let Some(frame) = batch.push(&raw, hit, wake_id.as_deref(), discard, prob, collect, limit) {
-                                let _ = training.try_send(frame);
+                                if let Ok(voice) = e.begin_voice() {
+                                    let _ = training.try_send((frame, voice));
+                                }
                             }
                         } else {
                             batch.reset();
@@ -1138,6 +1298,9 @@ impl Engine {
                         }
                     }
                     if let Some(live) = live {
+                        if active_native.as_ref().is_some_and(|turn| !turn.capture_live()) {
+                            continue;
+                        }
                         if muted_input && !e.store.voice_barge_in() {
                             // Preserve the input clock for the provider's turn detector.
                             static ZERO: [i16; 320] = [0; 320];
@@ -1203,6 +1366,7 @@ impl Engine {
     /// Системное сообщение колонки: сразу локальный сигнал (без сети и ключей — подтверждение есть всегда),
     /// затем голосом. Озвучка голосом ассистента ещё не перенесена — пока говорит штатная Алиса.
     pub fn system_notice(&self, chime: &[i16], text: &str, alice_text: &str) {
+        let Ok(_voice) = self.begin_voice() else { return };
         if self.player.start(RATE).is_ok() {
             let _ = self.player.write(&vec![0; RATE / 4]); // тракт просыпается
             let _ = self.player.write(chime);
@@ -1337,10 +1501,73 @@ impl Engine {
     fn trigger_with_wake(self: &Arc<Self>, source: &str, prob: f32, wake_id: Option<String>) {
         if source == "слово" && self.recording_word.load(Ordering::Acquire) { return; }
         if self.dismiss_timer(source) { return; }
+        self.start_turn(source, prob, wake_id, None);
+    }
+
+    pub(crate) fn start_native(self: &Arc<Self>, native: Arc<crate::native_lab::Turn>) -> bool {
+        if self.native_lab_port.load(Ordering::Acquire) == 0 || !self.mic.online() || !crate::native_lab::supported_station()
+            || native.capture_owner().is_none() || !native.capture_live()
+        {
+            return false;
+        }
+        let settings = self.store.get();
+        let profile = settings.active_profile();
+        if !native_profile(&profile) || !profile_missing(&self.host, &settings, &profile).is_empty() {
+            return false;
+        }
+        self.start_turn("штатное слово", 1.0, None, Some(native))
+    }
+
+    fn on_native_stop(
+        &self,
+        turn: &Arc<crate::native_lab::Turn>,
+        source: NativeStopSource,
+    ) -> bool {
+        let Ok(_voice) = self.voice_gate.native(&self.store) else { return false };
+        {
+            let owner = self.native_turn.lock().unwrap();
+            if !owner.as_ref().is_some_and(|active| Arc::ptr_eq(active, turn)) || turn.cancelled() {
+                return false;
+            }
+            // Mark before releasing the ownership lock: the socket will close
+            // independently of network requests and of the provider's close().
+            turn.request_local_stop();
+        }
+        log::info!(target:"jarvis::native_status","native_stop_detected source={}",source.label());
+        if let Some(cmds) = self.cmds.get() { cmds.suspend_native(turn); }
+        self.cancel_native(turn);
+        true
+    }
+
+    pub(crate) fn cancel_native(&self, turn: &Arc<crate::native_lab::Turn>) {
+        turn.cancel();
+        let live = {
+            let owner = self.native_turn.lock().unwrap();
+            if !owner.as_ref().is_some_and(|active| Arc::ptr_eq(active, turn)) {
+                return;
+            }
+            let mut st = self.st.lock().unwrap();
+            st.aborted = true;
+            st.holding = false;
+            st.hold.clear();
+            st.ring.clear();
+            st.live.take()
+        };
+        if let Some(live) = live {
+            self.player.stop(true);
+            live.close();
+        }
+    }
+
+    fn start_turn(self: &Arc<Self>, source: &str, prob: f32, wake_id: Option<String>, native: Option<Arc<crate::native_lab::Turn>>) -> bool {
+        let voice = if native.is_some() { self.voice_gate.native(&self.store) } else { self.begin_voice() };
+        let Ok(voice) = voice else { return false };
+        if source == "слово" && self.recording_word.load(Ordering::Acquire) { return false; }
+        let mut owner = self.native_turn.lock().unwrap();
         let (clip, wake_at) = {
             let mut st = self.st.lock().unwrap();
             if st.busy || st.last_wake.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
-                return;
+                return false;
             }
             let now = Instant::now();
             st.busy = true;
@@ -1362,6 +1589,8 @@ impl Engine {
         {
             self.leds.set_doa(deg);
         }
+        *owner = native.clone();
+        drop(owner);
         let by_word = source == "слово";
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
         let epoch = self.speech_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1371,7 +1600,7 @@ impl Engine {
         let raw_clip = if by_word { self.raw_mic.recent(clip.len()) } else { vec![] };
         // как у Алисы: услышал слово — сразу кольцо и разговор; проверка имени расшифровкой — по галочке
         let sure = !by_word || prob >= 0.9 || !self.store.with(|s| s.wake_check);
-        if sure {
+        if sure && native.is_none() {
             self.leds.set(Mode::Listening);
         }
         self.cancel_wake_reply_generation();
@@ -1387,9 +1616,11 @@ impl Engine {
             .name("converse".into())
             .stack_size(512 * 1024)
             .spawn(move || {
+                let _voice = voice;
                 struct ConverseGuard<'a> {
                     engine: &'a Engine,
                     completed: bool,
+                    native: Option<&'a crate::native_lab::Turn>,
                 }
                 impl Drop for ConverseGuard<'_> {
                     fn drop(&mut self) {
@@ -1398,6 +1629,7 @@ impl Engine {
                             if let Some(l) = self.engine.st.lock().unwrap_or_else(|p| p.into_inner()).live.take() {
                                 l.close();
                             }
+                            let mut owner = self.engine.native_turn.lock().unwrap_or_else(|p| p.into_inner());
                             let mut st = self.engine.st.lock().unwrap_or_else(|p| p.into_inner());
                             st.pending_wake = false;
                             st.busy = false;
@@ -1411,16 +1643,26 @@ impl Engine {
                             st.end_reason = None;
                             self.engine.reset_wake.store(true, Ordering::Relaxed);
                             crate::vqe_ctl::set_asr_mode(false);
-                            self.engine.leds.set(Mode::Off);
+                            *owner = None;
+                            drop(st);
+                            drop(owner);
+                            if self.native.is_none() {
+                                self.engine.leds.set(Mode::Off);
+                            }
+                            if let Some(turn) = self.native {
+                                if let Some(cmds) = self.engine.cmds.get() { cmds.suspend_native(turn); }
+                                turn.done();
+                            }
                         }
                     }
                 }
-                let mut guard = ConverseGuard { engine: &e, completed: false };
+                let mut guard = ConverseGuard { engine: &e, completed: false, native: native.as_deref() };
                 let preroll = if by_word { clip.clone() } else { vec![] };
-                let failure = e.converse(source_label, by_word, sure, preroll, clip, raw_clip, wake_at, prob, wake_id);
+                let failure = e.converse(source_label, by_word, sure, preroll, clip, raw_clip, wake_at, prob, wake_id, native.as_ref());
                 guard.completed = true;
                 *e.phrase_spot.lock().unwrap() = None;
                 let queued = {
+                    let mut owner = e.native_turn.lock().unwrap();
                     let mut st = e.st.lock().unwrap();
                     let q = st.pending_wake;
                     st.pending_wake = false;
@@ -1433,21 +1675,35 @@ impl Engine {
                     st.playback_started_at = None;
                     st.playback_ends_at = None;
                     st.end_reason = None;
+                    *owner = None;
                     q
                 };
                 e.reset_wake.store(true, Ordering::Relaxed);
                 crate::vqe_ctl::set_asr_mode(false);
-                if !e.saying.load(Ordering::Relaxed) {
-                    e.leds.set(Mode::Off);
-                }
-                if let Some(failure) = failure && !queued {
-                    e.announce_voice_failure(failure);
+                if let Some(turn) = native.as_deref() {
+                    if let Some(cmds) = e.cmds.get() { cmds.suspend_native(turn); }
+                    turn.done();
+                    if let Some(failure) = failure && !turn.local_stop_requested() {
+                        log::warn!(target: "jarvis::native_status", "native_voice_failure stage={} code={}", failure.stage.as_str(), failure.code());
+                        // Release the native request first, then use the optional stock TTS for a diagnosis.
+                        if failure.should_announce(queued) {
+                            e.announce_voice_failure(failure, true);
+                        }
+                    }
+                } else {
+                    if !e.saying.load(Ordering::Relaxed) {
+                        e.leds.set(Mode::Off);
+                    }
+                    if let Some(failure) = failure && failure.should_announce(queued) {
+                        e.announce_voice_failure(failure, false);
+                    }
                 }
                 if queued {
                     e.trigger("слово", 1.0);
                 }
             })
             .expect("поток разговора");
+        true
     }
 
     fn instructions(&self, s: &Settings, p: &Profile) -> String {
@@ -1538,7 +1794,7 @@ impl Engine {
     }
 
     /// Открыть разговор с моделью тем движком, который выбран у ассистента.
-    fn new_session(&self, s: &Settings, p: &Profile) -> Arc<dyn Session> {
+    fn new_session(&self, s: &Settings, p: &Profile, native: Option<&Arc<crate::native_lab::Turn>>) -> Arc<dyn Session> {
         if p.is_classic() {
             return crate::classic_voice::Classic::open_with(
                 &self.rt,
@@ -1581,6 +1837,10 @@ impl Engine {
                 brain: Some(self.brain(p)),
                 journal: self.journal.clone(),
                 memory: self.tools.memory.clone(),
+                mic_boost_db: s.mic_boost_db,
+                native_barge_in: native.is_some(),
+                station_capture_owner: native.and_then(|turn| turn.capture_owner()),
+                native_turn: native.map(Arc::downgrade),
                 proxy: Some(self.proxy.clone()),
             },
         )
@@ -1735,19 +1995,26 @@ impl Engine {
 
     /// Единый обработчик финального отказа реального голосового диалога (issue #34):
     /// короткий диагноз через штатный `START_VOCALIZE` Алисы без повторного вызова сломанного AI.
-    fn announce_voice_failure(self: &Arc<Self>, failure: crate::voice_error::VoiceFailure) {
+    fn announce_voice_failure(self: &Arc<Self>, failure: crate::voice_error::VoiceFailure, native: bool) {
+        let voice = if native { self.voice_gate.native(&self.store) } else { self.begin_voice() };
+        let Ok(voice) = voice else {
+            if native { log::info!(target:"jarvis::native_status","native_fallback skipped=voice_mode"); }
+            return;
+        };
         if failure.expected {
             return;
         }
         log::warn!("{}", failure.log_line());
+        if !self.store.with(|s| s.voice_error_alice) {
+            if native { log::info!(target:"jarvis::native_status","native_fallback skipped=disabled"); }
+            return;
+        }
         if !self.should_announce_failure(&failure, Instant::now()) {
             return;
         }
         self.leds.flash_error();
-        if !self.store.with(|s| s.voice_error_alice) {
-            return;
-        }
         if self.store.is_night() {
+            if native { log::info!(target:"jarvis::native_status","native_fallback skipped=night_mode"); }
             log::info!("диагностика голоса: ночной режим — короткий сигнал вместо речи Алисы");
             self.earcon(false);
             return;
@@ -1767,6 +2034,7 @@ impl Engine {
             .name("alice-diag".into())
             .stack_size(256 * 1024)
             .spawn(move || {
+                let _voice = voice;
                 struct SpeakingGuard<'a>(&'a Engine);
                 impl Drop for SpeakingGuard<'_> {
                     fn drop(&mut self) {
@@ -1774,13 +2042,21 @@ impl Engine {
                     }
                 }
                 let _guard = SpeakingGuard(&engine);
+                if native {
+                    // Give Quasar Bridge time to consume Done and release its player.
+                    std::thread::sleep(Duration::from_millis(350));
+                }
                 if engine.speech_epoch.load(Ordering::SeqCst) != epoch || engine.talking() {
+                    if native { log::info!(target:"jarvis::native_status","native_fallback skipped=superseded"); }
                     return;
                 }
+                if native { log::info!(target:"jarvis::native_status","native_fallback requested"); }
                 log::info!("диагностика Алисой: «{phrase}»");
-                if let Err(err) = alice::vocalize(&phrase, Duration::from_secs(15), || {
+                let result = alice::vocalize(&phrase, Duration::from_secs(15), || {
                     engine.speech_epoch.load(Ordering::SeqCst) != epoch || engine.talking()
-                }) {
+                });
+                if native { log::info!(target:"jarvis::native_status","native_fallback request_returned ok={}",result.is_ok()); }
+                if let Err(err) = result {
                     log::info!("диагностика Алисой недоступна ({err}) — локальный сигнал");
                     if engine.speech_epoch.load(Ordering::SeqCst) == epoch && !engine.talking() {
                         engine.earcon(false);
@@ -1802,9 +2078,13 @@ impl Engine {
         wake_at: Instant,
         wake_prob: f32,
         wake_id: Option<String>,
+        native: Option<&Arc<crate::native_lab::Turn>>,
     ) -> Option<crate::voice_error::VoiceFailure> {
         let s = self.store.get();
         let p = s.active_profile();
+        if native.is_some_and(|turn| !turn.capture_live() || !native_profile(&p)) {
+            return None;
+        }
         if by_word
             && s.counteractivation_enabled
             && self.bio.available()
@@ -1872,6 +2152,10 @@ impl Engine {
         if sure {
             events.listening(&source, by_word.then_some(wake_prob));
         }
+        let idle = if native.is_some() { idle.min(13.0) } else { idle };
+        // On Lite 1 the re-opened firmware request reports a timeout after
+        // roughly 17 s. Finish a quiet Native conversation while it can still
+        // accept a normal final response.
         let mut sess: Option<Arc<dyn Session>> = None;
         let mut out = None;
         let mut speaking = false;
@@ -1887,6 +2171,8 @@ impl Engine {
         let opening_at = wake_at;
         let mut ready_at = Instant::now();
         let mut last_voice: Option<Instant> = None;
+        let mut last_playback_frame = None::<Instant>;
+        let opus_playback = native.is_some_and(|turn| turn.uses_opus());
         let mut close_armed_at: Option<Instant> = None;
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let wake_ctx = (by_word
@@ -1918,7 +2204,10 @@ impl Engine {
                 self.leds.set(Mode::Thinking); // соединяюсь с моделью — бегущий огонёк
                 emit_dialog_event_for(&self.host, "dialog.thinking", &p, serde_json::json!({}));
             }
-            let x = self.new_session(&s, &p);
+            if native.is_some_and(|turn| !turn.capture_live()) {
+                return Err(None);
+            }
+            let x = self.new_session(&s, &p, native);
             let local_wait = by_word && self.wait_for_local_phrase(opening_at);
             let reply = if by_word && sure && !local_wait && s.wake_reply_enabled { self.cached_wake_reply(&p) } else { None };
             if reply.is_some() {
@@ -1959,7 +2248,7 @@ impl Engine {
             if self.st.lock().unwrap().aborted {
                 return Err(None);
             }
-            let ready_timeout = Duration::from_secs(if p.engine == "chatgpt" && self.store.with(|s| s.chatgpt_auto_switch) { 45 } else if p.engine == "gemini" { 22 } else { 12 });
+            let ready_timeout = Duration::from_secs(if native.is_some() { 7 } else if p.engine == "chatgpt" && self.store.with(|s| s.chatgpt_auto_switch) { 45 } else if p.engine == "gemini" { 22 } else { 12 });
             if let Err(e) = x.ready(ready_timeout) {
                 if self.st.lock().unwrap().aborted {
                     return Err(None);
@@ -1972,7 +2261,7 @@ impl Engine {
                 });
                 return Err(Some(failure));
             }
-            if let Err(e) = self.start_voice(&*x) {
+            if !opus_playback && let Err(e) = self.start_voice(&*x) {
                 x.dialog().finish_turn(&format!("динамик: {e}"));
                 return Err(Some(crate::voice_error::classify(
                     provider_id,
@@ -1982,13 +2271,20 @@ impl Engine {
                     false,
                 )));
             }
+            if let Some(turn) = native {
+                if !turn.has_audio() || self.st.lock().unwrap().aborted || !turn.ready() {
+                    return Err(None);
+                }
+            }
             *out = x.take_audio();
             *ready_at = Instant::now();
             if p.engine == "gemini" {
                 log::info!("Gemini: разговор готов за {:.2} с", opening_at.elapsed().as_secs_f64());
             }
             x.dialog().touch();
-            self.leds.set(Mode::Listening);
+            if native.is_none() {
+                self.leds.set(Mode::Listening);
+            }
             Ok(())
         };
         let close = |sess: &Option<Arc<dyn Session>>| {
@@ -2011,7 +2307,13 @@ impl Engine {
         }
         let x = sess.clone().unwrap();
         let out = out.unwrap();
+        let mut native_player = native.filter(|turn| turn.uses_opus())
+            .map(|turn| crate::native_lab::Playback::new(turn, x.rate()));
         let mut tick = Instant::now();
+        let mut diag_play_at=Instant::now();
+        let mut diag_play_received=0u64;
+        let mut diag_play_muted=0u64;
+        let mut diag_play_written=0u64;
         loop {
             let received = out.recv_timeout(Duration::from_millis(20));
             if x.dialog().take_stop_all() {
@@ -2046,7 +2348,8 @@ impl Engine {
                         close(&sess);
                         return Some(failure);
                     }
-                    if !answered && (user_spoke || x.dialog().heard_input_since(opening_at) || x.dialog().user_turns() > 0) {
+                    let pending_native = x.dialog().native_status(idle).is_some_and(|s| !matches!(s.phase, NativePhase::Listening));
+                    if pending_native || (!answered && (user_spoke || x.dialog().heard_input_since(opening_at) || x.dialog().user_turns() > 0)) {
                         events.ended("error");
                         let failure = crate::voice_error::classify(
                             provider_id,
@@ -2066,15 +2369,36 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(pcm) => {
-                    if !x.dialog().muted() {
+                    let muted=x.dialog().muted();
+                    let sample_count=pcm.len() as u64;
+                    if native.is_some() {
+                        diag_play_received+=sample_count;
+                        if muted {diag_play_muted+=sample_count;}
+                    }
+                    if !muted {
                         let is_loud = loud(&pcm);
-                        if !self.player.playing() && is_loud {
-                            let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
-                        }
-                        let wrote = self.player.write(&pcm).is_ok();
+                        let wrote = if let Some(player) = &mut native_player {
+                            match player.write(&pcm, is_loud) {
+                                Ok(wrote) => {
+                                    if wrote { last_playback_frame = Some(Instant::now()); }
+                                    wrote
+                                }
+                                Err(error) => {
+                                    log::warn!(target: "jarvis::native_status", "Штатное воспроизведение остановлено: {error}");
+                                    close(&sess);
+                                    return None;
+                                }
+                            }
+                        } else {
+                            if !self.player.playing() && is_loud {
+                                let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
+                            }
+                            self.player.write(&pcm).is_ok()
+                        };
                         if wrote {
+                            if native.is_some() {diag_play_written+=sample_count;}
                             let now = Instant::now();
-                            if p.engine == "gemini" || p.is_classic() {
+                            if native.is_none() && (p.engine == "gemini" || p.is_classic()) {
                                 self.st.lock().unwrap().echo.played(now, &pcm, x.rate());
                             }
                             if is_loud {
@@ -2091,12 +2415,18 @@ impl Engine {
                             if p.engine == "gemini" && last_voice.is_none() {
                                 log::info!("Gemini: первый голос через {:.2} с от открытия разговора", opening_at.elapsed().as_secs_f64());
                             }
-                            last_voice = Some(Instant::now());
+                            let now = Instant::now();
+                            last_voice = Some(now);
+                            if wrote { x.playback_dispatched(); x.dialog().native_audio(now); }
                         }
-                        self.leds.level(peak(&pcm) / 9000.0);
+                        if native.is_none() {
+                            self.leds.level(peak(&pcm) / 9000.0);
+                        }
                         if is_loud && !speaking {
                             speaking = true;
-                            self.leds.set(Mode::Speaking);
+                            if native.is_none() {
+                                self.leds.set(Mode::Speaking);
+                            }
                             events.speaking_start();
                         } else if !is_loud && speaking {
                             let drained = playback_drained(self.st.lock().unwrap().playback_ends_at, Instant::now());
@@ -2108,7 +2438,9 @@ impl Engine {
                                 }
                                 speaking = false;
                                 x.dialog().touch();
-                                self.leds.set(Mode::Listening);
+                                if native.is_none() {
+                                    self.leds.set(Mode::Listening);
+                                }
                                 events.speaking_end(false);
                                 events.listening("after_reply", None);
                             }
@@ -2116,11 +2448,24 @@ impl Engine {
                     }
                 }
             }
+            if native.is_some() && diag_play_at.elapsed()>=Duration::from_secs(1) {
+                log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=player_counters received_samples={diag_play_received} muted_samples={diag_play_muted} written_samples={diag_play_written}");
+                diag_play_at=Instant::now();
+            }
             if x.interrupted() {
-                while out.try_recv().is_ok(){}
-                self.player.stop(true);
+                let mut drained_samples=0u64;
+                while let Ok(pcm)=out.try_recv(){drained_samples+=pcm.len() as u64;}
+                if let Some(player) = &mut native_player {
+                    log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=play_interrupt reason=barge_in drained_samples={drained_samples}");
+                    player.interrupt();
+                    last_playback_frame = None;
+                } else {
+                    self.player.stop(true);
+                }
                 let mut st = self.st.lock().unwrap();
-                st.echo.stopped(Instant::now());
+                if native.is_none() {
+                    st.echo.stopped(Instant::now());
+                }
                 st.playback_started_at = None;
                 st.playback_ends_at = None;
                 drop(st);
@@ -2128,13 +2473,30 @@ impl Engine {
                     speaking = false;
                     events.speaking_end(true);
                 }
-                self.leds.set(Mode::Listening);
+                if native.is_none() {
+                    self.leds.set(Mode::Listening);
+                }
                 events.listening("interrupt", None);
+            }
+            if let Some(player) = &mut native_player
+                && last_playback_frame.is_some_and(|last| last.elapsed() >= Duration::from_millis(500))
+            {
+                if let Err(error) = player.finish() {
+                    log::warn!(target: "jarvis::native_status", "Штатное воспроизведение остановлено: {error}");
+                    close(&sess);
+                    return None;
+                }
+                last_playback_frame = None;
             }
             if x.dialog().close_requested() {
                 log::info!("разговор: музыка включена — закрываю разговор");
                 events.ended("command");
-                self.player.stop(true);
+                if let Some(player) = &mut native_player {
+                    log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=play_interrupt reason=close_requested");
+                    player.interrupt();
+                } else {
+                    self.player.stop(true);
+                }
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -2153,7 +2515,11 @@ impl Engine {
                 {
                     log::info!("разговор: завершён после подтверждения инструмента");
                     events.ended("command");
-                    self.player.finish(Duration::from_secs(3));
+                    if let Some(player) = &mut native_player {
+                        let _ = player.finish();
+                    } else {
+                        self.player.finish(Duration::from_secs(3));
+                    }
                     x.dialog().finish_turn("");
                     close(&sess);
                     return None;
@@ -2172,7 +2538,9 @@ impl Engine {
                 drop(st);
                 speaking = false;
                 x.dialog().touch();
-                self.leds.set(Mode::Listening);
+                if native.is_none() {
+                    self.leds.set(Mode::Listening);
+                }
                 events.speaking_end(false);
                 events.listening("after_reply", None);
             }
@@ -2183,15 +2551,21 @@ impl Engine {
                 let st = self.st.lock().unwrap();
                 (st.aborted || !st.live.as_ref().is_some_and(|l| same(l, &x)), st.end_reason)
             };
-            if stopped {
-                events.ended(end_reason.unwrap_or("stop"));
-                self.player.stop(true);
+            let capture_lost = native.is_some_and(|turn| !turn.capture_live() || !self.mic.online());
+            if stopped || capture_lost {
+                events.ended(if capture_lost { "error" } else { end_reason.unwrap_or("stop") });
+                if let Some(player) = &mut native_player {
+                    log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=play_interrupt reason={}",if capture_lost {"capture_lost"} else {"session_stopped"});
+                    player.interrupt();
+                } else {
+                    self.player.stop(true);
+                }
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
             }
             let working = x.dialog().delegations() > 0;
-            if working && !was_working && !speaking {
+            if native.is_none() && working && !was_working && !speaking {
                 if self.leds.phase() == Mode::Listening {
                     self.leds.set(Mode::Thinking);
                 }
@@ -2199,15 +2573,15 @@ impl Engine {
                     let (_, t, _) = x.dialog().utterance();
                     events.thinking(if t.is_empty() { None } else { Some(t.as_str()) });
                 }
-            } else if !working && was_working && !speaking && self.leds.phase() == Mode::Thinking {
+            } else if native.is_none() && !working && was_working && !speaking && self.leds.phase() == Mode::Thinking {
                 self.leds.set(Mode::Listening);
                 events.listening("resume", None);
             }
             was_working = working;
-            if !speaking {
+            if native.is_none() && !speaking {
                 self.leds.keep_alive();
             }
-            if session_stuck_silent(
+            if native.is_none() && session_stuck_silent(
                 by_word,
                 answered,
                 speaking,
@@ -2224,8 +2598,9 @@ impl Engine {
                 return None;
             }
             // разговор открыт сразу по слову, а человек так ничего и не сказал — слово сработало зря
-            if by_word && checked == 0 && x.dialog().user_turns() == 0
+            if should_check_false_trigger_guard(s.wake_false_trigger_guard, by_word, checked)
                 && ready_at.elapsed() > Duration::from_secs(5)
+                && x.dialog().user_turns() == 0
                 && !last_voice.is_some_and(|t| t > ready_at)
                 && !x.dialog().heard_input_since(opening_at)
             {
@@ -2238,6 +2613,25 @@ impl Engine {
                 return None;
             }
             let (id, text, since) = x.dialog().utterance();
+            if id != 0
+                && !x.handles_commands()
+                && let Some(turn) = native
+                && fastcmd::native_transcript_stop(&text)
+            {
+                let user_finalized = x.dialog().user_finalized();
+                let local_quiet_for = if user_finalized {
+                    None
+                } else {
+                    let now = Instant::now();
+                    let last_loud = self.st.lock().unwrap().last_loud;
+                    Some(native_transcript_local_quiet_for(last_loud, opening_at, now))
+                };
+                if native_transcript_stop_ready(user_finalized, since, local_quiet_for)
+                    && self.on_native_stop(turn, NativeStopSource::Transcript)
+                {
+                    continue;
+                }
+            }
             if id != 0 && (id != checked || text != checked_text) && !x.handles_commands() {
                 let command = fastcmd::command_for_phrase(&text, &self.listener.phrase());
                 let is_stop = fastcmd::is_stop(&command);
@@ -2262,7 +2656,13 @@ impl Engine {
                     if should_pre_mute {
                         if !pre_muted {
                             x.dialog().mute();
-                            self.player.stop(true);
+                            if let Some(player) = &mut native_player {
+                                log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=play_interrupt reason=command_pre_mute");
+                                player.interrupt();
+                                last_playback_frame = None;
+                            } else {
+                                self.player.stop(true);
+                            }
                             pre_muted = true;
                         }
                     } else if pre_muted {
@@ -2283,7 +2683,15 @@ impl Engine {
                             log::info!("уточнение команды: {error}");
                         }
                     } else {
-                        match self.handle(&x, &text, "модель") {
+                        match self.handle_with_interrupt(&x, &text, "модель", || {
+                            if let Some(player) = &mut native_player {
+                                log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=play_interrupt reason=local_command");
+                                player.interrupt();
+                                last_playback_frame = None;
+                            } else {
+                                self.player.stop(true);
+                            }
+                        }) {
                             HandleResult::Pass => {
                                 if pre_muted {
                                     x.dialog().unmute();
@@ -2292,6 +2700,9 @@ impl Engine {
                             }
                             HandleResult::Done => {
                                 events.ended(if x.dialog().stop_requested() { "stop" } else { "command" });
+                                if let Some(player) = &mut native_player {
+                                    let _ = player.finish();
+                                }
                                 close(&sess);
                                 {
                                     let mut st = self.st.lock().unwrap();
@@ -2302,6 +2713,31 @@ impl Engine {
                                 return None;
                             }
                             HandleResult::DoneSay(answer) => {
+                                if native.is_some() {
+                                    log::info!("Джарвис: ответ «{}»", crate::plugins::clip(&answer, 200));
+                                    x.dialog().unmute();
+                                    last_voice = None;
+                                    close_after_flag.store(true, Ordering::SeqCst);
+                                    if let Err(error) = x.say(&answer) {
+                                        log::info!("озвучка штатного диалога: {error}");
+                                        if let Some(player) = &mut native_player {
+                                            log::info!(target:"jarvis::native_status","voice_latency trace=0 mode=native stage=play_interrupt reason=say_failed");
+                                            player.interrupt();
+                                        }
+                                        let failure = x.last_failure().unwrap_or_else(|| {
+                                            crate::voice_error::classify(
+                                                provider_id,
+                                                crate::voice_error::Stage::Stream,
+                                                &error,
+                                                None,
+                                                false,
+                                            )
+                                        });
+                                        close(&sess);
+                                        return Some(failure);
+                                    }
+                                    continue;
+                                }
                                 let (aborted, end_reason) = {
                                     let mut st = self.st.lock().unwrap();
                                     let aborted = st.aborted || self.speech_epoch.load(Ordering::SeqCst) != converse_epoch;
@@ -2385,10 +2821,47 @@ impl Engine {
                     }
                 }
             }
-            if !speaking && x.dialog().idle(idle) {
+            let native_status = x.dialog().native_status(idle);
+            if let Some(status) = native_status {
+                if status.changed && let Some(turn) = native {
+                    match status.phase {
+                        NativePhase::Listening | NativePhase::UserSpeech => turn.listening(),
+                        NativePhase::Thinking | NativePhase::Tool | NativePhase::ToolResult | NativePhase::Recovery => turn.thinking(),
+                        NativePhase::Speaking => {},
+                    }
+                }
+                if status.decision == NativeDecision::Warn {
+                    x.dialog().native_recover();
+                    let recovery_session = x.clone();
+                    if std::thread::Builder::new().name("native-recovery".into()).spawn(move || {
+                        if recovery_session.say("Не удалось дождаться результата. Попробуй ещё раз.").is_err() {
+                            log::warn!(target: "jarvis::native_status", "native_recovery_request_failed");
+                            recovery_session.dialog().native_result_failed();
+                        }
+                    }).is_err() {
+                        x.dialog().native_result_failed();
+                    }
+                    continue;
+                }
+                if status.decision == NativeDecision::Failed {
+                    log::warn!(target: "jarvis::native_status", "native_recovery_no_audio");
+                    close(&sess);
+                    return Some(crate::voice_error::classify(provider_id, crate::voice_error::Stage::Stream, "Голосовой сервис не озвучил результат", None, false));
+                }
+            }
+            let output_idle = native.is_none() || last_voice.is_none_or(|at| at.elapsed().as_secs_f64() > idle);
+            let expired = native_status.map_or_else(|| output_idle && x.dialog().idle(idle), |status| status.decision == NativeDecision::Idle);
+            if expired {
                 log::info!("разговор: тишина {idle:.0} с — окончен");
-                events.ended("idle");
-                self.player.finish(Duration::from_secs(3));
+                if native.is_some() {
+                    let mic_activity = self.st.lock().unwrap().input_at.is_some_and(|at| at >= opening_at);
+                    log::info!(target: "jarvis::native_status", "native_voice_idle mic_activity={mic_activity} answer_started={answered}");
+                }
+                if let Some(player) = &mut native_player {
+                    let _ = player.finish();
+                } else {
+                    self.player.finish(Duration::from_secs(3));
+                }
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -2398,10 +2871,20 @@ impl Engine {
 
     /// Законченная фраза человека: «стоп», команды плагинов, Алисе и умному дому — сами, без модели.
     fn handle(&self, x: &Arc<dyn Session>, text: &str, from: &str) -> HandleResult {
+        self.handle_with_interrupt(x, text, from, || self.player.stop(true))
+    }
+
+    fn handle_with_interrupt(
+        &self,
+        x: &Arc<dyn Session>,
+        text: &str,
+        from: &str,
+        mut interrupt_playback: impl FnMut(),
+    ) -> HandleResult {
         let cmd = fastcmd::command_for_phrase(text, &self.listener.phrase());
-        let quiet = || {
+        let mut quiet = || {
             x.dialog().mute();
-            self.player.stop(true);
+            interrupt_playback();
         };
         let note = |route: &str, answer: &str| {
             x.dialog().annotate(route, answer);
@@ -2725,6 +3208,10 @@ impl Engine {
                     brain: None,
                     journal: Arc::new(Journal::default()),
                     memory: None,
+                    mic_boost_db: 0,
+                    native_barge_in: false,
+                    station_capture_owner: None,
+                    native_turn: None,
                     proxy: Some(self.proxy.clone()),
                 },
             )
@@ -2809,6 +3296,7 @@ impl Engine {
         let Some(sample) = self.cached_ha_phrase_file(filename) else {
             return Ok(false);
         };
+        let _voice = self.begin_voice().map_err(|_| INTERRUPTED.to_string())?;
         if self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return Err(INTERRUPTED.into());
         }
@@ -2932,6 +3420,7 @@ impl Engine {
         profile_ref: Option<&str>,
         use_ha_phrase_cache: bool,
     ) -> Result<bool, String> {
+        let _voice = self.begin_voice().map_err(|_| INTERRUPTED.to_string())?;
         if self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return Err(INTERRUPTED.into());
         }
@@ -3527,7 +4016,14 @@ impl Engine {
         alice::follow_logs(vec![
             (alice::MAIND_LOG, Box::new(move |line| {
                 let Some(e) = w1.upgrade() else { return };
-                if line.contains("onPhraseSpotted") && line.contains("alice_capability") && e.talking() {
+                let native = e.store.with(|s| s.voice_mode) == crate::voice_mode::VoiceMode::NativeReplacement;
+                if native && line.contains("Mute microphones") && !line.contains("Unmute microphones") {
+                    let turn = e.native_turn.lock().unwrap().clone();
+                    if let Some(turn) = turn {
+                        e.cancel_native(&turn);
+                    }
+                }
+                if !native && line.contains("onPhraseSpotted") && line.contains("alice_capability") && e.talking() {
                     e.end_chat("позвали Алису");
                     let _ = e.rt.block_on(e.music.call(&e.host, "stop", serde_json::Value::Null));
                 }
@@ -4192,6 +4688,15 @@ mod tests {
     }
 
     #[test]
+    fn false_trigger_guard_gate_is_opt_in_for_local_wake_only() {
+        let should_check = super::should_check_false_trigger_guard;
+        assert!(!should_check(false, true, 0));
+        assert!(!should_check(true, false, 0));
+        assert!(!should_check(true, true, 1));
+        assert!(should_check(true, true, 0));
+    }
+
+    #[test]
     fn spot_command_handles_music_transport_and_timer_dismiss() {
         use super::{SpotAction, classify_spot_command, classify_spot_command_with};
         assert_eq!(classify_spot_command("следующий", false, true, false), SpotAction::MusicTransport("next"));
@@ -4444,6 +4949,43 @@ mod tests {
         assert!(!command_settled_ex(Ready, false, true, ms(100), ms(200)));
         assert!(!command_settled_ex(Pending, false, true, ms(100), ms(500)));
         assert!(!command_settled_ex(Ready, false, false, ms(400), ms(400)));
+    }
+
+    #[test]
+    fn native_transcript_stop_requires_finality_or_stable_text_and_measured_local_quiet() {
+        use super::{Duration, native_transcript_stop_ready};
+        let ms = Duration::from_millis;
+
+        assert!(native_transcript_stop_ready(true, ms(0), None));
+        assert!(!native_transcript_stop_ready(false, ms(349), Some(ms(500))));
+        assert!(!native_transcript_stop_ready(false, ms(350), None));
+        assert!(!native_transcript_stop_ready(false, ms(350), Some(ms(349))));
+        assert!(native_transcript_stop_ready(false, ms(350), Some(ms(350))));
+    }
+
+    #[test]
+    fn native_transcript_quiet_uses_current_turn_age_until_loud_mic_activity() {
+        use super::{Duration, Instant, native_transcript_local_quiet_for, native_transcript_stop_ready};
+        let opening_at = Instant::now();
+        let now = opening_at + Duration::from_millis(350);
+
+        let quiet_without_a_loud_frame =
+            native_transcript_local_quiet_for(None, opening_at, now);
+        assert_eq!(quiet_without_a_loud_frame, Duration::from_millis(350));
+        assert!(native_transcript_stop_ready(
+            false,
+            Duration::from_millis(350),
+            Some(quiet_without_a_loud_frame),
+        ));
+
+        let last_loud = opening_at + Duration::from_millis(200);
+        let after_recent_speech = native_transcript_local_quiet_for(Some(last_loud), opening_at, now);
+        assert_eq!(after_recent_speech, Duration::from_millis(150));
+        assert!(!native_transcript_stop_ready(
+            false,
+            Duration::from_millis(350),
+            Some(after_recent_speech),
+        ));
     }
 
     #[test]

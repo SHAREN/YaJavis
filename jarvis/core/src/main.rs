@@ -6,6 +6,8 @@ mod alice;
 mod alice_music;
 mod phrasespot;
 mod launchpatch;
+mod voice_mode;
+mod native_lab;
 mod audio;
 mod bio;
 mod bluetooth;
@@ -107,6 +109,15 @@ fn flags() -> Flags {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("native-room") {
+        let action = std::env::args().nth(2).unwrap_or_default();
+        if let Err(error) = native_lab::provision_room(&action) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("module-manifest") {
         let id = std::env::args().nth(2).unwrap_or_default();
         if let Some(m) = plugins::modules::manifests().into_iter().find(|m| m.id == id) {
@@ -136,7 +147,7 @@ fn main() {
         println!("{}", serde_json::to_string(&plugins::compiled_modules()).expect("список модулей"));
         return;
     }
-    if std::env::args().nth(1).as_deref() == Some("version") {
+    if matches!(std::env::args().nth(1).as_deref(), Some("version" | "--version")) {
         println!("{}", version());
         return;
     }
@@ -211,7 +222,16 @@ fn main() {
             std::process::exit(1);
         }
     };
+    match voice_mode::normalize_incompatible_native_profile(&store) {
+        Ok(true) => log::warn!("Нативный режим выключен: активный профиль не поддерживает двусторонний голос"),
+        Ok(false) => {}
+        Err(e) => {
+            log::error!("Не удалось безопасно восстановить режим голосового ассистента: {e}");
+            std::process::exit(1);
+        }
+    }
     jlog::set_timezone(&store.with(|s| s.timezone.clone()));
+    jlog::set_private_voice(native_lab::supported_station() || store.with(|s| s.voice_mode == voice_mode::VoiceMode::NativeReplacement));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(8)
@@ -321,7 +341,7 @@ async fn run(f: Flags, store: settings::Store) {
     let host = plugins::Host::new(f.data.clone(), hooks);
     let _ = host_cell.set(Arc::downgrade(&host));
     {
-        let (host, proxy) = (host.clone(), proxy.clone());
+        let (host, proxy, store) = (host.clone(), proxy.clone(), store.clone());
         let installing = std::env::var_os("JARVIS_INSTALL_MODULE").is_some();
         if installing {
             host.load().await;
@@ -332,6 +352,7 @@ async fn run(f: Flags, store: settings::Store) {
             }
             tokio::spawn(proxy.run(host.clone()));
             host.clone().restore_pending_plugins().await;
+            vpn_sub::revalidate_cached_tcp_tls(&host, &store).await;
         });
     }
     {
@@ -400,7 +421,11 @@ async fn run(f: Flags, store: settings::Store) {
     let journal = Arc::new(journal::Journal::default());
     let memory = {
         let (a, b) = (store.clone(), store.clone());
-        memory::Memory::load(f.data.join("chatgpt-chat.json"), Box::new(move || !a.with(|s| s.memory.off)), Box::new(move || b.now()))
+        memory::Memory::load(
+            f.data.join("chatgpt-chat.json"),
+            Box::new(move || !native_lab::supported_station() && a.with(|s| !s.memory.off && s.voice_mode != voice_mode::VoiceMode::NativeReplacement)),
+            Box::new(move || b.now()),
+        )
     };
     {
         let m = memory.clone();
@@ -519,6 +544,15 @@ async fn run(f: Flags, store: settings::Store) {
     }
     memory.set_summarizer(Some(engine.summarizer()));
     engine.run(det);
+    #[cfg(unix)]
+    match native_lab::prepare(&f.data) {
+        Ok(Some((listener, port, lock))) => {
+            engine.native_lab_port.store(port, std::sync::atomic::Ordering::Release);
+            tokio::spawn(native_lab::serve(listener, engine.clone(), lock));
+        }
+        Ok(None) => {}
+        Err(e) => log::warn!("Нативный стенд: {e}"),
+    }
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
     #[cfg(unix)]
     {

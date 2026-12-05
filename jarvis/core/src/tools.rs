@@ -319,24 +319,34 @@ impl Tools {
     }
 
     pub fn switch_profile(&self, query: &str) -> Result<String, String> {
-        let (target_id, target_name, already_active) = self.store.with(|s| {
+        let (target_id, target_name) = self.store.with(|s| {
             if s.profiles.len() <= 1 {
                 return Err(String::from("На колонке настроен только один профиль."));
             }
             let target = match_profile(&s.profiles, query)?;
-            Ok((target.id.clone(), target.name.clone(), s.active == target.id))
+            Ok((target.id.clone(), target.name.clone()))
         })?;
-        if already_active {
+        let mut switched = false;
+        self.store.update(|s| -> std::io::Result<()> {
+            let Some(target) = s.profiles.iter().find(|p| p.id == target_id) else {
+                return Err(std::io::Error::other("Профиль больше не существует"));
+            };
+            if s.voice_mode == crate::voice_mode::VoiceMode::NativeReplacement
+                && !crate::engine::native_profile(target)
+            {
+                return Err(std::io::Error::other(
+                    "В нативном режиме выберите профиль провайдера с двусторонним голосом",
+                ));
+            }
+            if s.active != target_id {
+                s.active = target_id.clone();
+                switched = true;
+            }
+            Ok(())
+        }).map_err(|e| e.to_string())?;
+        if !switched {
             return Ok(format!("Профиль «{target_name}» уже активен."));
         }
-        self.store
-            .update(|s| -> std::io::Result<()> {
-                if s.profiles.iter().any(|p| p.id == target_id) {
-                    s.active = target_id.clone();
-                }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())?;
         if let Some(cb) = &self.on_profile_switch {
             cb();
         }
@@ -1136,6 +1146,43 @@ mod tests {
         let err = tools.switch_profile("взрослый").unwrap_err();
         assert!(err.contains("Взрослый 1") && err.contains("Взрослый 2"));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn voice_profile_switch_preserves_native_profile_eligibility() {
+        let dir = std::env::temp_dir().join(format!("jarvis-native-prof-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store.clone());
+        store.update(|s| -> std::io::Result<()> {
+            s.voice_mode = crate::voice_mode::VoiceMode::NativeReplacement;
+            let active_id = s.active.clone();
+            let active = s.profiles.iter_mut().find(|p| p.id == active_id).unwrap();
+            active.engine = "chatgpt".into();
+            active.mode = "live".into();
+            s.profiles.push(crate::settings::Profile {
+                id: "classic".into(),
+                name: "Классический".into(),
+                engine: "classic".into(),
+                mode: "classic".into(),
+                ..Default::default()
+            });
+            s.profiles.push(crate::settings::Profile {
+                id: "native".into(),
+                name: "Нативный".into(),
+                engine: "gemini".into(),
+                mode: "live".into(),
+                ..Default::default()
+            });
+            Ok(())
+        }).unwrap();
+
+        assert!(tools.switch_profile("classic").unwrap_err().contains("двусторонним голосом"));
+        assert_eq!(store.with(|s| s.active.clone()), "p1");
+        assert!(tools.switch_profile("native").unwrap().contains("Нативный"));
+        assert_eq!(store.with(|s| s.active.clone()), "native");
         let _ = std::fs::remove_dir_all(dir);
     }
 

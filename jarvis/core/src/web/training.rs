@@ -317,6 +317,9 @@ struct Background {
 }
 
 async fn start_background(State(app): State<App>, Json(input): Json<Background>) -> Response {
+    let Ok(_voice) = app.engine.begin_voice() else {
+        return bad(crate::voice_mode::ALICE_ONLY);
+    };
     if !app.engine.mic.online()
         || !app
             .engine

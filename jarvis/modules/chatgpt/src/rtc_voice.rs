@@ -2,7 +2,7 @@ use super::{Callback,ChatGpt,opus,rtc_runtime::RoutedRuntime,live_stats::Meter};
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},collections::BTreeMap,time::{Duration,Instant}};
 use serde_json::{Value,json};
 use base64::{Engine,engine::general_purpose::STANDARD as B64};
-use webrtc::{peer_connection::{PeerConnection,PeerConnectionBuilder,PeerConnectionEventHandler,RTCIceGatheringState,RTCPeerConnectionState},data_channel::{DataChannel,DataChannelEvent},media_stream::{track_local::{TrackLocal,static_sample::TrackLocalStaticSample},track_remote::{TrackRemote,TrackRemoteEvent}}};
+use webrtc::{peer_connection::{PeerConnection,PeerConnectionBuilder,PeerConnectionEventHandler,RTCIceGatheringState,RTCIceConnectionState,RTCPeerConnectionState},data_channel::{DataChannel,DataChannelEvent},media_stream::{track_local::{TrackLocal,static_sample::TrackLocalStaticSample},track_remote::{TrackRemote,TrackRemoteEvent}}};
 use rtc::{peer_connection::{configuration::{RTCConfigurationBuilder,media_engine::MediaEngine,interceptor_registry::register_default_interceptors,setting_engine::SettingEngineBuilder},sdp::RTCSessionDescription},rtp_transceiver::rtp_sender::{RTCRtpCodec,RTCRtpCodecParameters,RTCRtpEncodingParameters,RTCRtpCodingParameters,RtpCodecKind},media_stream::MediaStreamTrack};
 pub const LIVE_11: &str = "gpt-live-1.1-codex";
 const LIVE_1: &str = "gpt-live-1-codex";
@@ -19,7 +19,7 @@ const CHATGPT_VOICES: &[&str] = &[
     "aube", "rivage", "bubbie", "haetsal", "hanul", "himari", "rindo", "leher", "neer",
     "miko", "sonna", "rio", "viola", "tinta",
 ];
-pub struct RtcVoice {pub id:String,pub requested_model:&'static str,meter:Arc<Meter>,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,session_ready:tokio::sync::watch::Receiver<bool>,pending:Arc<Mutex<Vec<i16>>>,overflow_samples:AtomicUsize,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>}
+pub struct RtcVoice {pub id:String,pub requested_model:&'static str,meter:Arc<Meter>,pc:Arc<dyn PeerConnection>,dc:Arc<dyn DataChannel>,dc_state:tokio::sync::watch::Receiver<u8>,session_ready:tokio::sync::watch::Receiver<bool>,pending:Arc<Mutex<Vec<i16>>>,overflow_samples:AtomicUsize,stop:tokio::sync::watch::Sender<bool>,tasks:Mutex<Vec<tokio::task::JoinHandle<()>>>,latency:Arc<Mutex<RtcLatency>>}
 struct Guard(Option<Arc<dyn PeerConnection>>);
 impl Drop for Guard{fn drop(&mut self){if let Some(pc)=self.0.take() && let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
 struct StandbyInner{
@@ -74,8 +74,10 @@ impl StandbyPeer{
         let (stop,stop_rx)=tokio::sync::watch::channel(false);
         let (conn_tx,conn_rx)=tokio::sync::watch::channel(0u8);
         let gathered=Arc::new(tokio::sync::Notify::new());
-        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
-        let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(vec!["0.0.0.0:0".to_string()]).build().await.map_err(|e|e.to_string())?);
+        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false),latency:Arc::new(Mutex::new(RtcLatency::default()))});
+        // The proxied TCP stream's local endpoint is loopback. Advertise the same
+        // IP for ICE active candidates; NoAccept still prevents incoming direct traffic.
+        let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(vec![if runtime.proxied() { "127.0.0.1:0".to_string() } else { "0.0.0.0:0".to_string() }]).build().await.map_err(|e|e.to_string())?);
         let mut guard=Guard(Some(pc.clone()));
         let ssrc = AUDIO_SSRC;
         let track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("jarvis".into(),"audio".into(),"jarvis".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(ssrc),..Default::default()},codec,..Default::default()}])).map_err(|e|e.to_string())?);
@@ -180,7 +182,52 @@ async fn forward_audio(
         }
     }
 }
-struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool}
+#[derive(Default)]
+struct RtcLatency {
+    trace: u64,
+    native: bool,
+    turn: u64,
+    vad_stop: Option<Instant>,
+    opened: Option<Instant>,
+    last_decoded_voice: Option<Instant>,
+    onset: u64,
+    mic_max: usize,
+    mic_queue: usize,
+    mic_skipped: usize,
+    mic_received: usize,
+    mic_sent: usize,
+    mic_overflow: usize,
+    report_at: Option<Instant>,
+    report_counts: [usize;4],
+    report_backlog: bool,
+}
+impl RtcLatency {
+    fn mode(&self)->&'static str { if self.native { "native" } else { "classic" } }
+    fn stop(&mut self) {
+        self.turn+=1; self.vad_stop=Some(Instant::now());
+        if self.trace!=0 { eprintln!("voice_latency trace={} mode={} turn={} stage=provider_vad_stop rtp_mic_queue_ms={} rtp_mic_max_ms={} rtp_mic_trimmed_ms={}",self.trace,self.mode(),self.turn,self.mic_queue/16,self.mic_max/16,self.mic_skipped/16); }
+    }
+    fn transcript(&self) {
+        if self.trace!=0 { eprintln!("voice_latency trace={} mode={} stage=provider_input_transcript elapsed_ms={:?} rtp_mic_queue_ms={} rtp_mic_max_ms={} rtp_mic_trimmed_ms={}",self.trace,self.mode(),self.opened.map(|t|t.elapsed().as_millis()),self.mic_queue/16,self.mic_max/16,self.mic_skipped/16); }
+    }
+    fn report_mic(&mut self, now:Instant) {
+        if self.trace==0 { return; }
+        let previous=*self.report_at.get_or_insert(now);
+        let elapsed=now.saturating_duration_since(previous);
+        if elapsed < Duration::from_secs(2) { return; }
+        let totals=[self.mic_received,self.mic_sent,self.mic_skipped,self.mic_overflow];
+        let delta=std::array::from_fn::<usize,4,_>(|i|totals[i].saturating_sub(self.report_counts[i]));
+        let backlog=self.mic_queue>9600;
+        if backlog || self.report_backlog || delta[2]>0 || delta[3]>0 {
+            eprintln!("voice_latency trace={} mode={} stage=mic_clock interval_ms={} received_ms={} sent_capture_ms={} trimmed_ms={} overflow_ms={} queue_ms={}",self.trace,self.mode(),elapsed.as_millis(),delta[0]/16,delta[1]/16,delta[2]/16,delta[3]/16,self.mic_queue/16);
+        }
+        self.report_at=Some(now);self.report_counts=totals;self.report_backlog=backlog;
+    }
+    fn mark(&self,stage:&str) {
+        if self.trace!=0 && let Some(t)=self.vad_stop { eprintln!("voice_latency trace={} mode={} turn={} stage={} since_vad_ms={}",self.trace,self.mode(),self.turn,stage,t.elapsed().as_millis()); }
+    }
+}
+struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool,latency:Arc<Mutex<RtcLatency>>}
 impl Handler {
     fn claim(&self, id: String) { *self.id.lock().unwrap() = Some(id); }
     fn current_id(&self) -> Option<String> { self.id.lock().unwrap().clone() }
@@ -188,7 +235,11 @@ impl Handler {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_gathering_state_change(&self,state:RTCIceGatheringState){if state==RTCIceGatheringState::Complete{self.gathered.notify_one();}}
+    async fn on_ice_connection_state_change(&self,state:RTCIceConnectionState){
+        if self.current_id().is_some() { eprintln!("chatgpt_voice_connect stage=ice state={state:?}"); }
+    }
     async fn on_connection_state_change(&self,state:RTCPeerConnectionState){
+        if self.current_id().is_some() { eprintln!("chatgpt_voice_connect stage=peer state={state:?}"); }
         match state {
             RTCPeerConnectionState::Connected => {
                 let _ = self.conn_tx.send_if_modified(|s| if *s == 0 { *s = 1; true } else { false });
@@ -206,11 +257,12 @@ impl PeerConnectionEventHandler for Handler {
         if track.kind().await!=RtpCodecKind::Audio || self.track.swap(true,Ordering::SeqCst){return;}
         let Some(id)=self.current_id() else {return;};
         let services=self.services.clone();let mut stop=self.stop.clone();let meter=self.meter.lock().unwrap().clone();
+        let latency=self.latency.clone();
         let (audio, receiver) = tokio::sync::mpsc::channel(16);
         tokio::spawn(forward_audio(services.clone(), id.clone(), stop.clone(), receiver));
         tokio::spawn(async move {
             let mut decoder=match opus::Decoder::new(){Ok(d)=>d,Err(e)=>{emit(&services,&id,"error",e.into()).await;return;}};
-            let mut packets=BTreeMap::<u16,Vec<u8>>::new();let mut expected=None;let mut due=None;let mut last=Instant::now();let mut frame=960;
+            let mut packets=BTreeMap::<u16,(Vec<u8>,Instant)>::new();let mut expected=None;let mut due=None;let mut last=Instant::now();let mut frame=960;
             let mut target_buf = MIN_PLAYOUT_BUFFER;
             let mut rebuffering = true;
             let mut clean_streak = 0u32;
@@ -236,7 +288,7 @@ impl PeerConnectionEventHandler for Handler {
                         if due.is_some() && now.duration_since(last)<STREAM_RESET_GAP {
                             peak_gap=peak_gap.max(now.duration_since(last));
                         }
-                        packets.insert(sequence,packet.payload.to_vec());
+                        packets.insert(sequence,(packet.payload.to_vec(),now));
                         last=now;
                         if !packets.contains_key(&next) {
                             let earliest = packets.keys().min_by_key(|k| k.wrapping_sub(next)).copied();
@@ -301,7 +353,7 @@ impl PeerConnectionEventHandler for Handler {
                         concealed += 1;
                         clean_streak = 0;
                     }
-                    let input=packet.as_deref().or_else(||if fec{packets.get(&next.wrapping_add(1)).map(Vec::as_slice)}else{None});
+                    let input=packet.as_ref().map(|p|p.0.as_slice()).or_else(||if fec{packets.get(&next.wrapping_add(1)).map(|p|p.0.as_slice())}else{None});
                     let pcm=match decoder.decode(input,fec,if packet.is_some(){5760}else{frame}){Ok(p)=>p,Err(_)=>{emit(&services,&id,"error",json!("Повреждённый пакет Opus")).await;break;}};
                     if packet.is_some(){if let Some(m)=&meter{m.received(pcm.len());}}
                     frame=pcm.len().max(120);expected=Some(next.wrapping_add(1));
@@ -318,6 +370,16 @@ impl PeerConnectionEventHandler for Handler {
                     if decoded > 5 && packets.len() > target_frames + 8 && pcm.iter().all(|v| v.unsigned_abs() < 150) {
                         due = Some(now);
                         continue;
+                    }
+                    if pcm.iter().any(|v|v.unsigned_abs()>600) && let Some((_,arrival))=packet.as_ref() {
+                        let mut d=latency.lock().unwrap();
+                        let now=Instant::now();
+                        let onset=d.last_decoded_voice.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_millis(700));
+                        d.last_decoded_voice=Some(now);
+                        if d.trace!=0 && onset {
+                            d.onset+=1;
+                            eprintln!("voice_latency trace={} mode={} onset={} stage=first_voiced_rtp arrival_elapsed_ms={:?} decode_elapsed_ms={:?} arrival_since_vad_ms={:?} jitter_decode_ms={} target_buffer_ms={} rtp_mic_queue_ms={} rtp_mic_trimmed_ms={}",d.trace,d.mode(),d.onset,d.opened.and_then(|t|arrival.checked_duration_since(t)).map(|t|t.as_millis()),d.opened.map(|t|t.elapsed().as_millis()),d.vad_stop.and_then(|t|arrival.checked_duration_since(t)).map(|t|t.as_millis()),arrival.elapsed().as_millis(),target_buf.as_millis(),d.mic_queue/16,d.mic_skipped/16);
+                        }
                     }
                     if audio.try_send(pcm).is_err() {
                         if audio.is_closed() { break; }
@@ -341,6 +403,63 @@ struct ConnectedRtc {
     t_dtls: Duration,
     stop: tokio::sync::watch::Sender<bool>,
     receiver: tokio::sync::watch::Receiver<bool>,
+    latency: Arc<Mutex<RtcLatency>>,
+}
+
+// Count only transport types, not candidate addresses, SDP or user data.
+fn candidate_counts(answer: &str) -> (usize, usize) {
+    let mut counts = (0, 0);
+    for line in answer.lines().filter(|line| line.starts_with("a=candidate:")) {
+        match line.split_ascii_whitespace().nth(2) {
+            Some(p) if p.eq_ignore_ascii_case("tcp") => counts.0 += 1,
+            Some(p) if p.eq_ignore_ascii_case("udp") => counts.1 += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+#[test]
+fn candidate_counts_ignores_addresses_and_non_candidates() {
+    assert_eq!(candidate_counts("a=candidate:1 1 TCP 123 192.0.2.1 443 typ host\r\na=candidate:2 1 udp 123 192.0.2.2 9999 typ host\r\na=other: tcp "), (1, 1));
+    assert_eq!(candidate_counts("a=candidate:1 1 UDP 123 192.0.2.1 443 typ host"), (0, 1));
+}
+
+// webrtc 0.21.1 parses inline SDP candidates, but only add_ice_candidate
+// queues an outbound TCP connect for passive candidates. Re-submit each
+// usable endpoint once (audio/data m-lines may carry duplicate candidates).
+fn passive_tcp_candidates(answer: &str) -> Vec<rtc::peer_connection::transport::RTCIceCandidateInit> {
+    use rtc::ice::{candidate::unmarshal_candidate, tcp_type::TcpType};
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for line in answer.lines().filter_map(|line| line.strip_prefix("a=candidate:")) {
+        let Ok(candidate) = unmarshal_candidate(line) else { continue };
+        if candidate.network_type() != rtc::ice::network_type::NetworkType::Tcp4
+            || candidate.tcp_type() != TcpType::Passive { continue; }
+        let Ok(ip) = candidate.address().parse::<std::net::Ipv4Addr>() else { continue };
+        if candidate.port() == 0 || !seen.insert((ip, candidate.port())) { continue; }
+        result.push(rtc::peer_connection::transport::RTCIceCandidateInit {
+            candidate: format!("candidate:{line}"),
+            ..Default::default()
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn passive_tcp_candidates_ignore_active_udp_and_duplicate_endpoints() {
+    let answer = concat!(
+        "a=candidate:1 1 TCP 123 192.0.2.1 443 typ host tcptype passive\r\n",
+        "a=candidate:2 1 tcp 122 192.0.2.1 443 typ host tcptype passive\r\n",
+        "a=candidate:3 1 tcp 123 192.0.2.1 9 typ host tcptype active\r\n",
+        "a=candidate:4 1 udp 123 192.0.2.2 9999 typ host\r\n",
+        "a=candidate:5 1 tcp 123 192.0.2.3 8443 typ host tcptype passive\r\n"
+    );
+    let candidates=passive_tcp_candidates(answer);
+    assert_eq!(candidates.len(),2);
+    assert!(candidates.iter().all(|c| c.candidate.contains("tcptype passive")));
 }
 
 async fn connect_rtc_call(
@@ -352,8 +471,13 @@ async fn connect_rtc_call(
     claim_call_id: Option<&str>,
     auth: &Value,
     meter: Option<&Arc<Meter>>,
+    capture_owner: Option<u32>,
+    latency_trace: u64,
     t0: Instant,
 ) -> Result<ConnectedRtc, String> {
+    if capture_owner.is_some() && capture_owner != jarvis_station::lite_capture::owner() {
+        return Err("Штатный тракт микрофонов остановлен".into());
+    }
     let network = (provider.services)("network".into(), json!({})).await?;
     if let Some(error) = network["error"].as_str() {
         return Err(error.into());
@@ -378,6 +502,13 @@ async fn connect_rtc_call(
         ..
     } = peer.0.take().unwrap();
     let guard = Guard(Some(pc.clone()));
+    let latency = handler.latency.clone();
+    {
+        let mut d = latency.lock().unwrap();
+        d.trace = latency_trace;
+        d.native = capture_owner.is_some();
+        d.opened = Some(t0);
+    }
     if let Some(claim_id) = claim_call_id {
         handler.claim(claim_id.to_owned());
     } else {
@@ -411,14 +542,21 @@ async fn connect_rtc_call(
             .send()
     };
     let mut requested_model = LIVE_11;
-    let mut response = send(requested_model).await.map_err(|_| "Не создать звонок ChatGPT")?;
+    let mut response = send(requested_model).await.map_err(|e| {
+        let detail = super::net_error("Не создать звонок ChatGPT", &e);
+        eprintln!("chatgpt_voice_connect stage=signaling outcome=network_error proxy={} tcp_only={tcp_only}", runtime.proxied());
+        detail
+    })?;
     if matches!(response.status().as_u16(), 400 | 404 | 422) {
         let status = response.status();
         if !rejected_model(response).await {
             return Err(format!("ChatGPT отклонил голос {voice} или параметры звонка ({status})"));
         }
         requested_model = LIVE_1;
-        response = send(requested_model).await.map_err(|_| "Не создать резервный звонок ChatGPT")?;
+        response = send(requested_model).await.map_err(|e| {
+            eprintln!("chatgpt_voice_connect stage=signaling_fallback outcome=network_error proxy={} tcp_only={tcp_only}", runtime.proxied());
+            super::net_error("Не создать резервный звонок ChatGPT", &e)
+        })?;
     }
     let status = response.status();
     if !status.is_success() {
@@ -436,12 +574,11 @@ async fn connect_rtc_call(
         return Err("Слишком большой SDP".into());
     }
     let t_http = t0.elapsed();
-    if tcp_only
-        && !answer
-            .lines()
-            .any(|line| line.starts_with("a=candidate:") && line.to_ascii_lowercase().contains(" tcp "))
-    {
-        return Err("VPN не поддерживает UDP, а ChatGPT не предложил TCP ICE".into());
+    let (tcp_candidates, udp_candidates) = candidate_counts(&answer);
+    eprintln!("chatgpt_voice_connect stage=signaling outcome=ok proxy={} tcp_only={tcp_only} tcp_candidates={tcp_candidates} udp_candidates={udp_candidates}", runtime.proxied());
+    let passive_candidates = if tcp_only { passive_tcp_candidates(&answer) } else { Vec::new() };
+    if tcp_only && passive_candidates.is_empty() {
+        return Err("VPN не поддерживает UDP, а ChatGPT не предложил подходящий пассивный TCP ICE".into());
     }
     let bitrate = audio_bitrate(&answer);
     if claim_call_id.is_some() {
@@ -453,7 +590,10 @@ async fn connect_rtc_call(
     pc.set_remote_description(RTCSessionDescription::answer(answer).map_err(|e| e.to_string())?)
         .await
         .map_err(|e| e.to_string())?;
-    tokio::time::timeout(Duration::from_secs(12), async {
+    for candidate in passive_candidates {
+        pc.add_ice_candidate(candidate).await.map_err(|_| "[rtc_ice_dtls] Не удалось активировать TCP ICE".to_string())?;
+    }
+    let connected = tokio::time::timeout(Duration::from_secs(12), async {
         let state = *conn_rx
             .wait_for(|&s| s != 0)
             .await
@@ -463,9 +603,16 @@ async fn connect_rtc_call(
         } else {
             Err("Канал ChatGPT закрылся".to_string())
         }
-    })
-    .await
-    .map_err(|_| format!("Звонок ChatGPT с голосом {voice} не соединился за 12 секунд"))??;
+    }).await;
+    let (attempts, successes, failures, timeouts) = runtime.tcp_diagnostics();
+    let outcome = match &connected { Ok(Ok(())) => "ok", Ok(Err(_)) => "closed", Err(_) => "timeout" };
+    eprintln!("chatgpt_voice_connect stage=ice_dtls outcome={outcome} proxy={} tcp_only={tcp_only} socks_attempts={attempts} socks_successes={successes} socks_failures={failures} socks_timeouts={timeouts}", runtime.proxied());
+    if !matches!(&connected, Ok(Ok(()))) {
+        if runtime.proxied() && tcp_only && attempts > 0 && successes == 0 && failures + timeouts == attempts {
+            return Err("ошибка VPN-прокси: не удалось открыть TCP ICE через SOCKS".into());
+        }
+        return Err("[rtc_ice_dtls] Голосовой канал ChatGPT не установился".into());
+    }
     let t_dtls = t0.elapsed();
     let tag = if claim_call_id.is_some() { "ChatGPT" } else { "ChatGPT (STT)" };
     eprintln!(
@@ -485,6 +632,7 @@ async fn connect_rtc_call(
         t_dtls,
         stop,
         receiver,
+        latency,
     })
 }
 
@@ -544,6 +692,8 @@ impl RtcVoice {
             None,
             &auth,
             None,
+            None,
+            0,
             t0,
         )
         .await?;
@@ -790,6 +940,13 @@ impl RtcVoice {
             .ok_or("Неверный ID звонка")?
             .to_string();
         let voice = selected_voice(&params["profile"]["voice"])?;
+        let capture_owner = match params.get("station_capture_owner") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                u32::try_from(value.as_u64().ok_or_else(|| "Неверный владелец микрофона".to_string())?)
+                    .map_err(|_| "Неверный владелец микрофона".to_string())?,
+            ),
+        };
         let instructions = params["instructions"].as_str().unwrap_or("");
         let thread = params["profile"]["thread"]
             .as_str()
@@ -810,6 +967,8 @@ impl RtcVoice {
             Some(&id),
             &auth,
             Some(&meter),
+            capture_owner,
+            params["latency_trace"].as_u64().unwrap_or(0),
             t0,
         )
         .await?;
@@ -818,6 +977,8 @@ impl RtcVoice {
         let requested_model = conn.requested_model;
         let bitrate = conn.bitrate;
         let t_dtls = conn.t_dtls;
+        let stop = conn.stop.clone();
+        let latency = conn.latency.clone();
         let pc = conn.pc;
         let track = conn.track;
         let dc = conn.dc;
@@ -827,15 +988,57 @@ impl RtcVoice {
         let (ready_tx,session_ready)=tokio::sync::watch::channel(false);
         let pending=Arc::new(Mutex::new(Vec::<i16>::new()));let mut receiver_feed=receiver.clone();let feed=pending.clone();let services=provider.services.clone();let feed_id=id.clone();
         let feed_meter=meter.clone();
+        let stop_feed = stop.clone();
+        let (mic_report_tx, mut mic_reports) = tokio::sync::mpsc::channel(1);
+        let feed_latency=latency.clone();
+        let session_latency=latency.clone();
         let feeder=tokio::spawn(async move{
             let mut encoder=match opus::Encoder::with_bitrate(bitrate){Ok(e)=>e,Err(e)=>{emit(&services,&feed_id,"error",e.into()).await;return;}};
-            let mut mic = super::mic::MicClock::new();
+            let mut mic = if capture_owner.is_some() { super::mic::MicClock::native_catchup() } else { super::mic::MicClock::new() };
+            let mut report_at = Instant::now();
+            let mut sent_packets = 0u64;
+            let mut capture_samples = 0usize;
+            let mut padding_samples = 0usize;
+            let mut rtp_energy=0u64;
+            let mut rtp_peak=0u16;
+            let mut rtp_quiet=0u64;
+            let mut rtp_above_220=0u64;
             let mut tick=tokio::time::interval(Duration::from_millis(20));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {tokio::select!{_=receiver_feed.changed()=>break,_=tick.tick()=>{
-                let pcm = mic.take(&mut feed.lock().unwrap());
+            loop {tokio::select!{biased;_=receiver_feed.changed()=>break,_=tick.tick()=>{
+                if capture_owner.is_some() && capture_owner != jarvis_station::lite_capture::owner() {
+                    stop_feed.send_replace(true);
+                    feed.lock().unwrap().clear();
+                    emit(&services, &feed_id, "closed", Value::Null).await;
+                    break;
+                }
+                let (pcm,captured)={let mut q=feed.lock().unwrap();let before=q.len();let (pcm,captured)=mic.take_with_count(&mut q);let after=q.len();
+                    let mut d=feed_latency.lock().unwrap();d.mic_max=d.mic_max.max(before);d.mic_queue=after;d.mic_skipped+=before.saturating_sub(after+captured);d.mic_sent+=captured;d.report_mic(Instant::now());(pcm,captured)};
                 let packet=match encoder.encode(&pcm){Ok(p)=>p,Err(_)=>break};
                 if track.write_sample(ssrc,AUDIO_PAYLOAD,&rtc::media::Sample{data:packet.into(),duration:Duration::from_millis(20),..rtc::media::Sample::new(Instant::now())},&[]).await.is_err(){break;}
                 feed_meter.sent(20);
+                if capture_owner.is_some() {
+                    sent_packets += 1;
+                    capture_samples += captured;
+                    padding_samples += pcm.len() - captured;
+                    for &sample in &pcm {
+                        let a=sample.unsigned_abs();
+                        rtp_energy+=u64::from(a)*u64::from(a);
+                        rtp_peak=rtp_peak.max(a);
+                        rtp_quiet+=u64::from(a<=16);
+                        rtp_above_220+=u64::from(a>220);
+                    }
+                    if report_at.elapsed() >= Duration::from_secs(1) {
+                        if mic_report_tx.try_send((sent_packets, capture_samples, padding_samples)).is_ok() {
+                            let samples=(capture_samples+padding_samples) as u64;
+                            let rms=if samples==0{0}else{((rtp_energy as f64/samples as f64).sqrt()) as u64};
+                            let trace=feed_latency.lock().unwrap().trace;
+                            eprintln!("voice_latency trace={trace} mode=native stage=mic_rtp_level samples={samples} rms={rms} peak={rtp_peak} quiet_samples={rtp_quiet} above_220={rtp_above_220} capture_samples={capture_samples} padding_samples={padding_samples}");
+                            (rtp_energy,rtp_peak,rtp_quiet,rtp_above_220)=(0,0,0,0);
+                            report_at = Instant::now();
+                            (sent_packets, capture_samples, padding_samples) = (0, 0, 0);
+                        }
+                    }
+                }
             }}}
             if mic.skipped_zero_samples > 0 {
                 eprintln!("ChatGPT: при разборе очереди пропущено {} нулевых отсчётов", mic.skipped_zero_samples);
@@ -845,13 +1048,19 @@ impl RtcVoice {
         let event_meter=meter.clone();
         let reader=tokio::spawn(async move{
             let mut work=tokio::task::JoinSet::new();let mut seen=std::collections::HashSet::new();
+            let mut event_types = std::collections::HashSet::new();
             let mut dc_opened=false;
             let mut logged_ready=false;
             let mut user_deltas=false;
             let dc_deadline=tokio::time::sleep(Duration::from_secs(10));
             tokio::pin!(dc_deadline);
+            let mut reporting = capture_owner.is_some();
             loop{tokio::select!{
                 biased;_=events_stop.changed()=>break,
+                report=mic_reports.recv(),if reporting=>match report {
+                    Some((packets, samples, padding))=>emit(&services,&event_id,"native_mic_uplink",json!([packets,samples,padding])).await,
+                    None=>reporting=false,
+                },
                 _=work.join_next(),if !work.is_empty()=>{},
                 _=&mut dc_deadline,if !dc_opened=>break,
                 event=channel.poll()=>match event{
@@ -868,6 +1077,33 @@ impl RtcVoice {
                             let _=dc_tx.send_replace(1);
                         }
                         if message.data.len()>4*1024*1024{break;}let Ok(event)=serde_json::from_slice::<Value>(&message.data)else{continue;};let _=ready_tx.send_replace(true);let kind=event["type"].as_str().unwrap_or("");let text=event["item"]["text"].as_str().or_else(||event["delta"].as_str()).unwrap_or("");
+                        if capture_owner.is_some() {
+                            // Log every semantic boundary (rather than only the first occurrence).
+                            // Only fixed classifications; no transcript, payload or remote identifier.
+                            let boundary = match kind {
+                                "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>"speech_started",
+                                "input_audio_buffer.speech_stopped"|"session.input_audio.speech_stopped"=>"speech_stopped",
+                                "response.created"|"response.started"|"session.response.created"|"session.response.started"=>"response_started",
+                                "response.done"|"response.completed"|"response.cancelled"|"session.response.completed"|"session.response.done"|"session.response.cancelled"|"response.failed"|"response.incomplete"|"session.response.failed"|"session.response.incomplete"=>"response_finished",
+                                "output_audio_buffer.started"|"session.output_audio.started"=>"output_started",
+                                "output_audio_buffer.stopped"|"session.output_audio.stopped"=>"output_stopped",
+                                "output_audio_buffer.cleared"=>"output_cleared",
+                                "input_transcript.added"|"session.input_transcript.added"|"conversation.item.input_audio_transcription.completed"=>"input_transcript_complete",
+                                "session.closed"=>"closed",
+                                _=>"",
+                            };
+                            if !boundary.is_empty() {
+                                let d=latency.lock().unwrap();
+                                eprintln!("voice_latency trace={} mode=native stage=rtc_boundary elapsed_ms={} kind={boundary}",d.trace,t0.elapsed().as_millis());
+                            }
+                            // Only protocol event names, never payload, IDs, transcripts, or search terms.
+                            if kind.len() <= 80 && !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_')
+                                && ["session.", "response.", "delegation.", "input_audio_buffer.", "output_audio_buffer.", "input_transcript.", "output_transcript."].iter().any(|prefix| kind.starts_with(prefix))
+                                && event_types.len() < 128 && event_types.insert(kind.to_owned())
+                            {
+                                eprintln!("native_rtc_event type={kind}");
+                            }
+                        }
                         match kind {
                             "session.started"|"session.created"|"session.updated"=>{
                                 if !logged_ready && matches!(kind, "session.started" | "session.created") {
@@ -879,24 +1115,79 @@ impl RtcVoice {
                                 }
                             },
                             "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>emit(&services,&event_id,"speech_started",Value::Null).await,
-                            "session.input_transcript.delta"|"input_transcript.delta"=>{user_deltas=true;emit(&services,&event_id,"user",text.into()).await},
-                            "session.input_transcript.added"|"input_transcript.added"|"conversation.item.input_audio_transcription.completed"=>{
+                            "input_audio_buffer.speech_stopped"|"session.input_audio.speech_stopped"=>{latency.lock().unwrap().stop();emit(&services,&event_id,"speech_stopped",Value::Null).await;},
+                            "response.created"|"response.started"|"session.response.created"|"session.response.started"=>{latency.lock().unwrap().mark("provider_response_start");emit(&services,&event_id,"response_started",Value::Null).await;},
+                            "response.done"|"response.completed"|"response.cancelled"|"session.response.completed"|"session.response.done"|"session.response.cancelled"=>{
+                                emit(&services,&event_id,"response_finished",Value::Null).await;
+                                if capture_owner.is_some() && matches!(event["response"]["status"].as_str(), Some("failed"|"incomplete")) {
+                                    emit(&services,&event_id,"native_result_failed",Value::Null).await;
+                                }
+                            },
+                            "response.failed"|"response.incomplete"|"session.response.failed"|"session.response.incomplete"=>{
+                                emit(&services,&event_id,"response_finished",Value::Null).await;
+                                if capture_owner.is_some() { emit(&services,&event_id,"native_result_failed",Value::Null).await; }
+                            },
+                            "output_audio_buffer.started"|"session.output_audio.started"=>{latency.lock().unwrap().mark("provider_output_start");emit(&services,&event_id,"output_started",Value::Null).await;},
+                            "input_transcript.added"|"session.input_transcript.added"|"conversation.item.input_audio_transcription.completed"=>{
+                                latency.lock().unwrap().transcript();
+                                emit(&services,&event_id,"input_transcript_complete",Value::Null).await;
                                 let final_text = event["item"]["text"].as_str().or_else(||event["transcript"].as_str()).or_else(||event["delta"].as_str()).unwrap_or("");
-                                // GPT-Live присылает речь только кусками `added` по ~200 мс, слово может
-                                // разорваться между ними. Без дельт это не итог, а очередной кусок: склеиваем как есть (#66).
                                 if user_deltas || kind.starts_with("conversation.") {
                                     emit_user_final(&services,&event_id,final_text).await;
                                 } else if !final_text.is_empty() {
                                     emit(&services,&event_id,"user",final_text.into()).await;
                                 }
                             },
+                            "session.input_transcript.delta"|"input_transcript.delta"=>{user_deltas=true;emit(&services,&event_id,"user",text.into()).await},
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
                             "delegation.created"|"session.delegation.created"=>{
-                                let item=event.get("item").unwrap_or(&event);let task=item["content"].as_array().into_iter().flatten().filter_map(|v|v["text"].as_str()).collect::<String>();let delegation=item["id"].as_str().unwrap_or("").to_string();
-                                if task.is_empty() || delegation.is_empty() || !seen.insert(delegation.clone()){continue;}if seen.len()>1024 || work.len()>=8{break;}
+                                let item=event.get("item").or_else(|| event.get("delegation")).unwrap_or(&event);
+                                let task=item["content"].as_str().or_else(||item["task"].as_str()).map(str::to_owned)
+                                    .unwrap_or_else(|| item["content"].as_array().into_iter().flatten().filter_map(|v|v["text"].as_str()).collect::<String>());
+                                let delegation=item["id"].as_str().or_else(||item["delegation_item_id"].as_str()).or_else(||event["delegation_item_id"].as_str()).unwrap_or("").to_string();
+                                if task.is_empty() || delegation.is_empty() {
+                                    if capture_owner.is_some() {
+                                        eprintln!("native_tool_invalid_envelope");
+                                        emit(&services,&event_id,"native_result_failed",Value::Null).await;
+                                    }
+                                    continue;
+                                }
+                                if !seen.insert(delegation.clone()){continue;}
+                                if seen.len()>1024 || work.len()>=8{
+                                    if capture_owner.is_some() {
+                                        eprintln!("native_tool_capacity_exceeded");
+                                        emit(&services,&event_id,"native_result_failed",Value::Null).await;
+                                        continue;
+                                    }
+                                    break;
+                                }
                                 let services=services.clone();let id=event_id.clone();let dc=channel.clone();emit(&services,&id,"working",json!(1)).await;
-                                work.spawn(async move{let answer=tokio::time::timeout(Duration::from_secs(45),(services)("voice.brain".into(),json!({"id":id,"task":task}))).await.unwrap_or_else(|_|Err("Бэкенд не ответил вовремя".into())).unwrap_or_else(|e|json!(format!("Не получилось: {e}")));
-                                    let text=answer.as_str().unwrap_or("");for chunk in chunks(text,500){if dc.send_text(&json!({"type":"delegation.context.append","delegation_item_id":delegation,"channel":"speakable","content":[{"type":"input_text","text":chunk}]}).to_string()).await.is_err(){break;}}emit(&services,&id,"working",json!(-1)).await;});
+                                work.spawn(async move {
+                                    let started = Instant::now();
+                                    // The core applies its own deadline; leave time to send its error back.
+                                    let limit = if capture_owner.is_some() { 80 } else { 45 };
+                                    let answer=tokio::time::timeout(Duration::from_secs(limit),(services)("voice.brain".into(),json!({"id":id,"task":task}))).await;
+                                    let (text, outcome) = match answer {
+                                        Ok(Ok(value)) if value.as_str().is_some_and(|s| !s.trim().is_empty()) => (value.as_str().unwrap().to_owned(), "ok"),
+                                        Ok(Ok(_)) => ("Не удалось получить ответ от инструмента.".into(), "empty"),
+                                        Ok(Err(_)) => ("Не удалось выполнить запрос. Сообщи пользователю об ошибке.".into(), "error"),
+                                        Err(_) => ("Не удалось дождаться результата инструмента. Сообщи пользователю об ошибке.".into(), "timeout"),
+                                    };
+                                    let mut delivered = true;
+                                    for chunk in chunks(&text,500) {
+                                        if dc.send_text(&json!({"type":"delegation.context.append","delegation_item_id":delegation,"channel":"speakable","content":[{"type":"input_text","text":chunk}]}).to_string()).await.is_err(){
+                                            delivered=false;
+                                            break;
+                                        }
+                                    }
+                                    if capture_owner.is_some() {
+                                        eprintln!("native_tool_finished outcome={outcome} delivered={delivered} elapsed_ms={}", started.elapsed().as_millis());
+                                    }
+                                    emit(&services,&id,"working",json!(-1)).await;
+                                    if !delivered && capture_owner.is_some() {
+                                        emit(&services,&id,"native_result_failed",Value::Null).await;
+                                    }
+                                });
                             },
                             "session.closed"=>break,
                             "error"=>{
@@ -913,16 +1204,30 @@ impl RtcVoice {
                 }
             }}event_meter.finish_background();let _=dc_tx.send_replace(2);let _=ready_tx.send_replace(true);emit(&services,&event_id,"closed",Value::Null).await;
         });
-        conn.guard.0.take();Ok(Arc::new(Self{id,requested_model,meter,pc,dc,dc_state,session_ready,pending,overflow_samples:AtomicUsize::default(),stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
+        conn.guard.0.take();Ok(Arc::new(Self{id,requested_model,meter,pc,dc,dc_state,session_ready,pending,overflow_samples:AtomicUsize::default(),stop,tasks:Mutex::new(vec![feeder,reader]),latency:session_latency}))
     }
     pub fn feed(&self,data:&str)->Result<(),String>{
         if data.len()>256*1024{return Err("Слишком большой кадр микрофона".into());}let bytes=B64.decode(data).map_err(|_|"Неверный PCM")?;if bytes.len()%2!=0{return Err("Неверный PCM".into());}
         let mut queue = self.pending.lock().unwrap();
+        if *self.stop.borrow() { return Err("Голосовой тракт уже закрыт".into()); }
+        let mut d=self.latency.lock().unwrap();
+        let received=bytes.len()/2;
+        d.mic_received+=received;
         let remaining = (20 * 16_000usize).saturating_sub(queue.len());
-        let dropped = (bytes.len() / 2).saturating_sub(remaining);
-        if dropped > 0 { self.overflow_samples.fetch_add(dropped, Ordering::Relaxed); }
+        let accepted=received.min(remaining);
+        let dropped=received-accepted;
+        if dropped > 0 { self.overflow_samples.fetch_add(dropped, Ordering::Relaxed); d.mic_overflow+=dropped; }
         queue.extend(bytes.chunks_exact(2).take(remaining).map(|b| i16::from_le_bytes([b[0], b[1]])));
-        Ok(())
+        d.mic_max=d.mic_max.max(queue.len());
+        if d.native && queue.len()>160000 { d.mic_skipped+=super::mic::compact_native_queue(&mut queue); }
+        let limit=if d.native { 160000 } else { 20*16_000usize };
+        if queue.len()>limit {
+            let count=queue.len()-limit;
+            queue.drain(..count);
+            self.overflow_samples.fetch_add(count,Ordering::Relaxed);
+            d.mic_overflow+=count;
+        }
+        d.mic_queue=queue.len();Ok(())
     }
     pub async fn say(&self,text:&str)->Result<(),String>{
         let mut dc_state=self.dc_state.clone();
@@ -944,7 +1249,7 @@ impl RtcVoice {
     pub async fn close(&self){
         let dropped = self.overflow_samples.swap(0, Ordering::Relaxed);
         if dropped > 0 { eprintln!("ChatGPT: переполнение очереди RTP, пропущено {dropped} отсчётов микрофона"); }
-        self.meter.finish();self.meter.flush().await;self.stop.send_replace(true);let _=self.pc.close().await;let tasks=std::mem::take(&mut*self.tasks.lock().unwrap());for task in tasks{task.abort();let _=task.await;}}
+        self.stop.send_replace(true);self.pending.lock().unwrap().clear();self.meter.finish();self.meter.flush().await;let _=self.pc.close().await;let tasks=std::mem::take(&mut*self.tasks.lock().unwrap());for task in tasks{task.abort();let _=task.await;}}
 }
 impl Drop for RtcVoice{fn drop(&mut self){self.meter.finish_background();self.stop.send_replace(true);for task in self.tasks.lock().unwrap().drain(..){task.abort();}let pc=self.pc.clone();if let Ok(rt)=tokio::runtime::Handle::try_current(){rt.spawn(async move{let _=pc.close().await;});}}}
 fn chunks(text:&str,max:usize)->Vec<&str>{let mut result=vec![];let mut rest=text;while !rest.is_empty(){let mut end=rest.len().min(max);while !rest.is_char_boundary(end){end-=1;}if end==0{end=rest.chars().next().unwrap().len_utf8();}result.push(&rest[..end]);rest=&rest[end..];}result}
