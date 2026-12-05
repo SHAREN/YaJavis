@@ -525,6 +525,16 @@ pub fn classify(
         return mk(stage, FailureKind::AudioError, None, "Проверьте динамик колонки и повторите попытку.", true);
     }
 
+    // Account preparation can fail before the network connection is attempted.
+    if provider == "chatgpt" && matches!(stage, Stage::Config | Stage::Auth | Stage::Connect | Stage::Stream) {
+        if lower.contains("нужно заново войти в аккаунт chatgpt") || lower.contains("нет доступного входа chatgpt") {
+            return mk(Stage::Auth, FailureKind::AuthInvalid, None, "Войдите заново в ChatGPT в настройках подключения.", false);
+        }
+        if lower.contains("аккаунту недоступен этот сервис chatgpt") {
+            return mk(Stage::Auth, FailureKind::AccessDenied, None, "Проверьте доступ аккаунта к выбранному сервису ChatGPT.", false);
+        }
+    }
+
     if stage == Stage::Config {
         if lower.contains("ограничил голосовые звонки") || lower.contains("лимит")
             || (provider == "chatgpt" && (lower.contains("ограничение chatgpt") || lower.contains("voice_usage_limit_reached") || lower.contains("usage_limit_reached") || contains_http(&lower, "429")))
@@ -688,6 +698,20 @@ mod tests {
         }
         let voice = classify("chatgpt", Stage::Stream, "voice_usage_limit_reached", None, false);
         assert_eq!(voice.kind, FailureKind::ChatGptVoiceLimit);
+    }
+
+    #[test]
+    fn chatgpt_account_preparation_errors_are_not_network_errors() {
+        for stage in [Stage::Config, Stage::Auth, Stage::Connect, Stage::Stream] {
+            for (raw, kind) in [
+                ("Нужно заново войти в аккаунт ChatGPT", FailureKind::AuthInvalid),
+                ("Нет доступного входа ChatGPT", FailureKind::AuthInvalid),
+                ("Аккаунту недоступен этот сервис ChatGPT", FailureKind::AccessDenied),
+                ("Ограничение ChatGPT: повторите позже [retry=35s]", FailureKind::QuotaUnknown),
+            ] {
+                assert_eq!(classify("chatgpt",stage,raw,None,false).kind,kind,"{raw}");
+            }
+        }
     }
 
     #[test]

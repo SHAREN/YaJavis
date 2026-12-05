@@ -187,7 +187,28 @@ pub fn prepare(s: &mut Settings, p: &Value) -> Result<Value, String> {
             return Ok(s.chatgpt.clone());
         }
     }
-    Err("Нет доступного аккаунта ChatGPT: проверьте вход или дождитесь окончания ограничения в «Подключениях»".into())
+    // Preserve the actual restriction for the requested service, rather than
+    // describing an account restriction as a network or configuration failure.
+    if let Some(a) = s.chatgpt_accounts.iter().find(|a| a.id == s.chatgpt_active) {
+        if !crate::chatgpt::signed_in(&a.auth) || a.status == "auth" {
+            return Err("Нужно заново войти в аккаунт ChatGPT".into());
+        }
+        let restriction = |status: &str, retry_after: i64| -> Option<String> {
+            match status {
+                "auth" => Some("Нужно заново войти в аккаунт ChatGPT".into()),
+                "access" => Some("Аккаунту недоступен этот сервис ChatGPT".into()),
+                "limit" if retry_after > now() => Some(format!("Ограничение ChatGPT: повторите позже [retry={}s]", retry_after.saturating_sub(now()).max(1))),
+                _ => None,
+            }
+        };
+        if let Some(err) = restriction(&a.status, a.retry_after) {
+            return Err(err);
+        }
+        if let Some(err) = a.services.get(scope(p)).and_then(|r| restriction(&r.status, r.retry_after)) {
+            return Err(err);
+        }
+    }
+    Err("Нет доступного входа ChatGPT".into())
 }
 pub fn failover(s: &mut Settings, p: &Value) -> Result<Value, String> {
     if s.chatgpt["_local_id"] != p["before"]["_local_id"]
@@ -379,6 +400,24 @@ mod tests {
         assert!(prepare(&mut s, &Value::Null).is_ok());
         assert_eq!(summary(&s)["accounts"][0]["status"], "limit");
     }
+    #[test]
+    fn prepare_preserves_account_and_service_restrictions() {
+        let mut s = Settings::default();
+        add(&mut s, auth("a")).unwrap();
+        let voice = json!({"scope":"voice"});
+        let codex = json!({"scope":"codex"});
+        s.chatgpt_accounts[0].services.insert("voice".into(), Restriction {
+            status:"limit".into(), retry_after:now()+60,
+        });
+        let err=prepare(&mut s,&voice).unwrap_err();
+        assert!(err.starts_with("Ограничение ChatGPT") && err.contains("[retry="));
+        assert!(prepare(&mut s,&codex).is_ok());
+        s.chatgpt_accounts[0].services.get_mut("voice").unwrap().status="access".into();
+        assert!(prepare(&mut s,&voice).unwrap_err().contains("недоступен этот сервис"));
+        s.chatgpt_accounts[0].status="auth".into();
+        assert!(prepare(&mut s,&codex).unwrap_err().contains("заново войти"));
+    }
+
     #[test]
     fn mark_ok_clears_limit_status_after_confirmed_success() {
         let mut s = Settings::default();
