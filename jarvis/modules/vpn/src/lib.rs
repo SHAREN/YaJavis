@@ -18,6 +18,7 @@ mod xhttp;
 use config::Config;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -36,6 +37,9 @@ pub struct Vpn {
     apply_lock: tokio::sync::Mutex<()>,
     active: Mutex<Option<Live>>,
     stopped: AtomicBool,
+    // Short-lived private SOCKS listeners for per-node diagnostics. Never change active.
+    probe_lock: tokio::sync::Mutex<()>,
+    probe_routes: Arc<Mutex<HashMap<String, Vpn>>>,
 }
 struct Live {
     raw: String,
@@ -120,7 +124,52 @@ impl Vpn {
             apply_lock: tokio::sync::Mutex::new(()),
             active: Mutex::new(None),
             stopped: AtomicBool::new(false),
+            probe_lock: tokio::sync::Mutex::new(()),
+            probe_routes: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Start an isolated SOCKS tunnel for a diagnostic request. Only the private
+    /// plugin RPC receives its credentials. The caller must close it; TTL also
+    /// closes it after cancellation, crash or a lost RPC response.
+    pub async fn probe_open(&self, params: Value) -> Result<Value, String> {
+        let _guard = self.probe_lock.lock().await;
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err("модуль VPN остановлен".into());
+        }
+        if self.probe_routes.lock().unwrap().len() >= 2 {
+            return Err("проверка узлов уже выполняется".into());
+        }
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| "Не создать ID проверки")?;
+        let id = hex::encode(bytes);
+        let isolated = Vpn::new();
+        let route = isolated.request(params).await?;
+        if route["socks"].as_str().is_none() {
+            return Err("VPN: пустой тестовый маршрут".into());
+        }
+        {
+            let mut routes = self.probe_routes.lock().unwrap();
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err("модуль VPN остановлен".into());
+            }
+            routes.insert(id.clone(), isolated);
+        }
+        let weak = Arc::downgrade(&self.probe_routes);
+        let expires = id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if let Some(routes) = weak.upgrade() {
+                routes.lock().unwrap().remove(&expires);
+            }
+        });
+        Ok(json!({"id": id, "route": route}))
+    }
+
+    pub fn probe_close(&self, params: Value) -> Result<Value, String> {
+        let id = params["id"].as_str().ok_or("VPN: нужен ID проверки")?;
+        self.probe_routes.lock().unwrap().remove(id);
+        Ok(json!({"ok":true}))
     }
 
     /// Validate a replacement without changing the active tunnel or opening network sockets.
@@ -273,6 +322,7 @@ impl Vpn {
 
     pub async fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.probe_routes.lock().unwrap().clear();
         let live = self.active.lock().unwrap().take();
         if let Some(live) = live {
             live.close().await;

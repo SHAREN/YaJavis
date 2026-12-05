@@ -499,6 +499,28 @@ fn stage_errors_include_stage_and_redact_server_host() {
 }
 
 #[tokio::test]
+async fn isolated_probe_routes_do_not_switch_active_tunnel() {
+    let vpn = Vpn::new();
+    let active_link = format!("vless://{UUID}@127.0.0.1:12345");
+    let test_link = format!("vless://{UUID}@127.0.0.1:12346");
+    let active = vpn.request(json!({"link":active_link})).await.unwrap();
+    let first = vpn.probe_open(json!({"link":test_link})).await.unwrap();
+    let second = vpn.probe_open(json!({"link":test_link})).await.unwrap();
+    assert_ne!(first["route"]["socks"], active["socks"]);
+    assert_ne!(first["route"]["socks"], second["route"]["socks"]);
+    assert!(vpn.probe_open(json!({"link":test_link})).await.is_err());
+    assert_eq!(vpn.request(json!({"link":active_link})).await.unwrap()["socks"], active["socks"]);
+    vpn.probe_close(json!({"id":first["id"]})).unwrap();
+    // Closing a probe does not stop the original listener.
+    assert!(TcpStream::connect(active["socks"].as_str().unwrap()).await.is_ok());
+    let third = vpn.probe_open(json!({"link":test_link})).await.unwrap();
+    vpn.probe_close(json!({"id":second["id"]})).unwrap();
+    vpn.probe_close(json!({"id":third["id"]})).unwrap();
+    vpn.stop().await;
+    assert!(vpn.probe_open(json!({"link":test_link})).await.is_err());
+}
+
+#[tokio::test]
 async fn probe_measures_reachability_without_touching_tunnel() {
     tokio::time::timeout(Duration::from_secs(6), async {
         assert!(Vpn::probe(json!({"link": ""})).await.is_err());

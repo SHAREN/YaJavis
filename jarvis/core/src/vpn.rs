@@ -23,7 +23,7 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.socks
             .parse::<SocketAddr>()
             .is_ok_and(|a| a.ip().is_loopback() && a.port() > 0)
