@@ -1473,6 +1473,14 @@ impl Engine {
         }
     }
 
+    /// Stable identity of an active classic dialog. Never claim focus for an
+    /// aborted turn or while Jarvis' own alarm is ringing.
+    pub(crate) fn native_focus_turn(&self) -> Option<Instant> {
+        if self.timers.is_ringing() { return None; }
+        let st = self.st.lock().unwrap();
+        if !st.aborted && (st.busy || st.live.is_some()) { st.last_wake } else { None }
+    }
+
     /// Приглушать ли музыку. Прерванный разговор (быстрая фраза, «стоп») музыку не держит,
     /// даже пока сессия ещё закрывается: громкость возвращается сразу после щелчка.
     pub fn ducks_music(&self) -> bool {
