@@ -238,11 +238,15 @@ async fn tcp_remote_dns_reuse_replacement_and_shutdown() {
         let link = format!("vless://{UUID}@127.0.0.1:{port}");
         let state = vpn.request(json!({"link":link})).await.unwrap();
         assert_eq!(state, vpn.request(json!({"link":link})).await.unwrap());
+        assert_eq!(state["info"]["tcp_tunnel_health"]["status"], "untested");
         let mut socket = socks(&state, "no-local-dns.invalid.xx", 443).await;
         socket.write_all(b"ping").await.unwrap();
         let mut bytes = [0; 4];
         socket.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"pong");
+        let updated = vpn.request(json!({"link":link})).await.unwrap();
+        assert_eq!(updated["info"]["tcp_tunnel_health"]["status"], "traffic_ok");
+        assert_eq!(updated["socks"], state["socks"]);
         assert!(
             vpn.request(json!({"link":"vless://invalid"}))
                 .await

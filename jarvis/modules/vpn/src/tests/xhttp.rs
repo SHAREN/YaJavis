@@ -278,9 +278,63 @@ async fn xhttp_refuses_tls_without_h2_instead_of_downgrading() {
         );
         let state = vpn.request(json!({"link":link})).await.unwrap();
         drop(socks_expect(&state, "no-local-dns.invalid.xx", 443, 5).await);
+        let updated = vpn.request(json!({"link":link})).await.unwrap();
+        assert_eq!(updated["info"]["tcp_tunnel_health"]["status"], "setup_failed");
         vpn.stop().await;
         server.abort();
         let _ = server.await;
+    }).await.unwrap();
+}
+
+// The same TLS configuration must recover after the station's wall clock jumps
+// from the boot epoch to the synchronized time; never disable certificate checks.
+#[tokio::test]
+async fn xhttp_tls_retries_after_clock_sync_without_recreating_config() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use reality_tls::{pki_types::UnixTime, time_provider::TimeProvider};
+    #[derive(Debug)]
+    struct Clock(AtomicBool);
+    impl TimeProvider for Clock {
+        fn current_time(&self) -> Option<UnixTime> {
+            Some(if self.0.load(Ordering::Acquire) {
+                UnixTime::now()
+            } else {
+                UnixTime::since_unix_epoch(Duration::from_secs(60))
+            })
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let cert = rcgen::generate_simple_self_signed(vec!["vpn.example.org".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        )).with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into()).unwrap();
+        server.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config::parse(&format!("vless://{UUID}@127.0.0.1:{}?type=xhttp&security=tls&sni=vpn.example.org&mode=stream-one", listener.local_addr().unwrap().port())).unwrap();
+        let mut tls = (*transport::tls_config_with_extra_root(&config, cert.cert.der().clone()).unwrap()).clone();
+        let clock = Arc::new(Clock(AtomicBool::new(false)));
+        tls.time_provider = clock.clone();
+        let tls = Arc::new(tls);
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(socket).await.is_err());
+            let (socket, _) = listener.accept().await.unwrap();
+            let socket = acceptor.accept(socket).await.unwrap();
+            assert_eq!(socket.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        });
+        let name = reality_tls::pki_types::ServerName::try_from("vpn.example.org").unwrap();
+        let mut first = crate::tls_io::TlsIo::new(Box::new(TcpStream::connect((config.host.as_str(),config.port)).await.unwrap()), reality_tls::ClientConnection::new(tls.clone(), name.clone()).unwrap());
+        let err = first.handshake().await.unwrap_err();
+        assert!(err.to_string().contains("certificate_not_yet_valid"), "{err}");
+        drop(first);
+        clock.0.store(true, Ordering::Release);
+        let mut second = crate::tls_io::TlsIo::new(Box::new(TcpStream::connect((config.host.as_str(),config.port)).await.unwrap()), reality_tls::ClientConnection::new(tls, name).unwrap());
+        second.handshake().await.unwrap();
+        assert_eq!(second.alpn_protocol(), Some(b"h2".as_slice()));
+        peer.await.unwrap();
     }).await.unwrap();
 }
 
