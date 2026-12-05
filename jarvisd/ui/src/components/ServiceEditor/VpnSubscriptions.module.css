@@ -1,3 +1,10 @@
+.serviceStatus {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
 .wrap {
   display: grid;
   gap: 12px;
