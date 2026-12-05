@@ -13,6 +13,8 @@ use std::{
 
 /// Открытый голосовой разговор с моделью. Микрофон — в feed, голос модели — из канала take_audio.
 pub trait Session: Send + Sync {
+    /// Local correlation ID for diagnostic metadata (zero if unavailable).
+    fn diagnostic_trace(&self) -> usize { 0 }
     fn handles_commands(&self)->bool{false}
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);

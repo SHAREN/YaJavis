@@ -77,8 +77,53 @@ pub type Brain = Arc<dyn Fn(String) -> BoxFut<Result<BrainReply, String>> + Send
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Weak<ChatGptSession>>>> = LazyLock::new(Mutex::default);
 
+// Diagnostic statistics only; never retain samples or transcript content.
+#[derive(Default)]
+pub(crate) struct DiagLevels {
+    samples: u64,
+    energy: u64,
+    peak: u16,
+    quiet: u64,
+    above_75: u64,
+    above_220: u64,
+    clipped: u64,
+}
+impl DiagLevels {
+    pub(crate) fn observe(&mut self, pcm: &[i16]) {
+        self.samples += pcm.len() as u64;
+        for &v in pcm {
+            let a = v.unsigned_abs();
+            self.energy += u64::from(a) * u64::from(a);
+            self.peak = self.peak.max(a);
+            self.quiet += u64::from(a <= 16);
+            self.above_75 += u64::from(a > 75);
+            self.above_220 += u64::from(a > 220);
+            self.clipped += u64::from(a >= 32767);
+        }
+    }
+    pub(crate) fn report(&self, trace: usize, elapsed: u128, stage: &str) {
+        let rms = ((self.energy as f64 / self.samples.max(1) as f64).sqrt()) as u64;
+        log::info!("voice_latency trace={trace} mode=classic stage={stage} elapsed_ms={elapsed} samples={} rms={rms} peak={} quiet_samples={} above_75={} above_220={} clipped={}", self.samples,self.peak,self.quiet,self.above_75,self.above_220,self.clipped);
+    }
+}
+#[derive(Default)]
+struct VoiceDiag {
+    mic: DiagLevels,
+    sent: DiagLevels,
+    output: DiagLevels,
+    report_at: Option<Instant>,
+    received: u64,
+    enqueued: u64,
+    dropped: u64,
+    bot_fragments: u64,
+    bot_chars: u64,
+}
+static DIAG_TRACE: AtomicUsize = AtomicUsize::new(1);
+
 pub struct ChatGptSession {
     id: String,
+    trace: usize,
+    diag: Mutex<VoiceDiag>,
     dialog: Dialog,
     journal: Arc<Journal>,
     memory: Option<Arc<crate::memory::Memory>>,
@@ -119,6 +164,8 @@ impl ChatGptSession {
         let (stx, srx) = sync_channel(1);
         let s = Arc::new(ChatGptSession {
             id: new_id(),
+            trace: DIAG_TRACE.fetch_add(1, Ordering::Relaxed),
+            diag: Mutex::default(),
             dialog: Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL),
             journal: o.journal,
             memory: o.memory,
@@ -161,7 +208,7 @@ impl ChatGptSession {
         let t0 = Instant::now();
         let open = async {
             let left = Duration::from_secs(42).saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
-            let response = n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions}), left).await?;
+            let response = n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions, "diagnostic_trace": self.trace}), left).await?;
             if let Some(model) = response["requested_model"].as_str() {
                 log::info!("ChatGPT: запрошена модель {model} (фактическую подтверждает событие сессии)");
             }
@@ -182,6 +229,7 @@ impl ChatGptSession {
         let ok = res.is_ok();
         if ok {
             let queued_samples = self.pending.lock().unwrap().len();
+            log::info!("voice_latency trace={} mode=classic stage=ready elapsed_ms={} core_queue_ms={}",self.trace,self.created.elapsed().as_millis(),queued_samples/16);
             log::info!(
                 "ChatGPT: разговор готов за {:.2} с, в очереди микрофона {:.2} с",
                 self.created.elapsed().as_secs_f64(),
@@ -202,6 +250,7 @@ impl ChatGptSession {
                 if pcm.is_empty() {
                     break;
                 }
+                self.diag.lock().unwrap().sent.observe(&pcm);
                 let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
                 if n.notify("voice.feed", json!({"id": self.id, "pcm": B64.encode(bytes)})).await.is_err() {
                     self.cancel();
@@ -222,6 +271,7 @@ impl ChatGptSession {
             if pcm.is_empty() {
                 continue;
             }
+            self.diag.lock().unwrap().sent.observe(&pcm);
             let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
             if n.notify("voice.feed", json!({"id": self.id, "pcm": B64.encode(bytes)})).await.is_err() {
                 break;
@@ -232,6 +282,10 @@ impl ChatGptSession {
         let _ = n.request("voice.close", json!({"id": self.id}), Duration::from_secs(1)).await;
         let dropped = self.overflow_samples.load(Ordering::Relaxed);
         if dropped > 0 { log::warn!("ChatGPT: переполнение очереди ядра, пропущено {dropped} отсчётов микрофона"); }
+        {
+            let d=self.diag.lock().unwrap();
+            log::info!("voice_latency trace={} mode=classic stage=output_summary elapsed_ms={} received_samples={} enqueued_samples={} dropped_samples={} bot_fragments={} bot_chars={}",self.trace,self.created.elapsed().as_millis(),d.received,d.enqueued,d.dropped,d.bot_fragments,d.bot_chars);
+        }
         self.finish();
         if ok {
             tokio::spawn(async move {
@@ -280,6 +334,7 @@ impl ChatGptSession {
 }
 
 impl Session for ChatGptSession {
+    fn diagnostic_trace(&self) -> usize { self.trace }
     fn voice_barge_in(&self) -> bool {
         false
     }
@@ -294,6 +349,20 @@ impl Session for ChatGptSession {
         queue_mic(&mut pending, pcm);
         let dropped = pcm.len() - (pending.len() - previous);
         if dropped > 0 { self.overflow_samples.fetch_add(dropped, Ordering::Relaxed); }
+        let queued = pending.len();
+        drop(pending);
+        let mut d=self.diag.lock().unwrap();
+        d.mic.observe(pcm);
+        let now=Instant::now();
+        let at=*d.report_at.get_or_insert(now);
+        if now.duration_since(at)>=Duration::from_secs(1) {
+            let elapsed=self.created.elapsed().as_millis();
+            d.mic.report(self.trace,elapsed,"mic_core_level");
+            d.sent.report(self.trace,elapsed,"mic_sent_level");
+            d.output.report(self.trace,elapsed,"output_pcm_level");
+            log::info!("voice_latency trace={} mode=classic stage=output_counters elapsed_ms={elapsed} core_queue_ms={} overflow_ms={} received_samples={} enqueued_samples={} dropped_samples={} bot_fragments={} bot_chars={}",self.trace,queued/16,self.overflow_samples.load(Ordering::Relaxed)/16,d.received,d.enqueued,d.dropped,d.bot_fragments,d.bot_chars);
+            d.mic=DiagLevels::default(); d.sent=DiagLevels::default(); d.output=DiagLevels::default(); d.report_at=Some(now);
+        }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.out_rx.lock().unwrap().take()
@@ -346,6 +415,12 @@ pub fn module_voice_event(p: Value) {
         return;
     }
     let text = value.as_str().unwrap_or("");
+    if matches!(kind,"speech_started"|"speech_stopped"|"response_started"|"response_finished"|"output_started"|"closed") {
+        log::info!("voice_latency trace={} mode=classic stage=core_event elapsed_ms={} kind={kind}",s.trace,s.created.elapsed().as_millis());
+    }
+    if kind=="user" {
+        log::info!("voice_latency trace={} mode=classic stage=input_transcript elapsed_ms={} user_chars={} final_fragment={}",s.trace,s.created.elapsed().as_millis(),text.chars().count(),p.get("final").or(p.get("Final")).and_then(Value::as_bool)==Some(true));
+    }
     match kind {
         "speech_started" => s.dialog.heard_input(Instant::now()),
         "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
@@ -354,6 +429,7 @@ pub fn module_voice_event(p: Value) {
         }
         "user" => s.dialog.on_user(text),
         "bot" => {
+            { let mut d=s.diag.lock().unwrap(); d.bot_fragments+=1; d.bot_chars+=text.chars().count() as u64; }
             {
                 let mut turn = s.turn.lock().unwrap();
                 if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
@@ -421,10 +497,12 @@ pub fn module_voice_event(p: Value) {
             if data.len() % 2 != 0 {
                 return;
             }
-            let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-            if let Some(tx) = s.out_tx.lock().unwrap().as_ref() {
-                let _ = tx.try_send(pcm);
-            }
+            let pcm: Vec<i16> = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+            let samples=pcm.len() as u64;
+            { let mut d=s.diag.lock().unwrap(); d.received+=samples; d.output.observe(&pcm); }
+            let sent=s.out_tx.lock().unwrap().as_ref().is_some_and(|tx|tx.try_send(pcm).is_ok());
+            let mut d=s.diag.lock().unwrap();
+            if sent {d.enqueued+=samples;} else {d.dropped+=samples;}
         }
         _ => {}
     }
@@ -570,6 +648,14 @@ mod tests {
         let cancelled=tokio::sync::Notify::new();cancelled.notify_one();
         assert!(super::await_open(std::future::pending(),&cancelled).await.unwrap_err().contains("отменён"));
     }
+    #[test]
+    fn diagnostic_levels_are_aggregate_only() {
+        let mut d=super::DiagLevels::default();
+        d.observe(&[0,-16,75,221,-32768]);
+        assert_eq!((d.samples,d.peak,d.quiet,d.above_75,d.above_220,d.clipped),(5,32768,2,2,2,1));
+        assert_eq!(d.energy,1_073_796_546);
+    }
+
     #[test]
     fn efforts_and_ids() {
         assert_eq!(super::effort("gpt-6.1-sol", "none"), "low");

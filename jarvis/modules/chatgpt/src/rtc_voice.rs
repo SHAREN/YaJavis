@@ -867,6 +867,7 @@ impl RtcVoice {
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .ok_or("Неверный ID звонка")?
             .to_string();
+        let trace=params["diagnostic_trace"].as_u64().unwrap_or(0);
         let voice = selected_voice(&params["profile"]["voice"])?;
         let instructions = params["instructions"].as_str().unwrap_or("");
         let thread = params["profile"]["thread"]
@@ -908,12 +909,25 @@ impl RtcVoice {
         let feeder=tokio::spawn(async move{
             let mut encoder=match opus::Encoder::with_bitrate(bitrate){Ok(e)=>e,Err(e)=>{emit(&services,&feed_id,"error",e.into()).await;return;}};
             let mut mic = super::mic::MicClock::new();
+            let mut report_at=Instant::now();
+            let mut samples=0u64; let mut energy=0u64; let mut peak=0u16;
+            let mut quiet=0u64; let mut above_220=0u64;
+            let mut packets=0u64; let mut encoded_bytes=0u64;
             let mut tick=tokio::time::interval(Duration::from_millis(20));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {tokio::select!{_=receiver_feed.changed()=>break,_=tick.tick()=>{
-                let pcm = mic.take(&mut feed.lock().unwrap());
+                let (pcm,queue_ms)={let mut q=feed.lock().unwrap();let pcm=mic.take(&mut q);(pcm,q.len()/16)};
+                for &v in &pcm {let a=v.unsigned_abs();samples+=1;energy+=u64::from(a)*u64::from(a);peak=peak.max(a);quiet+=u64::from(a<=16);above_220+=u64::from(a>220);}
                 let packet=match encoder.encode(&pcm){Ok(p)=>p,Err(_)=>break};
+                encoded_bytes+=packet.len() as u64;
                 if track.write_sample(ssrc,AUDIO_PAYLOAD,&rtc::media::Sample{data:packet.into(),duration:Duration::from_millis(20),..rtc::media::Sample::new(Instant::now())},&[]).await.is_err(){break;}
                 feed_meter.sent(20);
+                packets+=1;
+                if report_at.elapsed()>=Duration::from_secs(1) {
+                    let rms=((energy as f64/samples.max(1) as f64).sqrt()) as u64;
+                    eprintln!("voice_latency trace={trace} mode=classic stage=mic_rtp_level elapsed_ms={} samples={samples} rms={rms} peak={peak} quiet_samples={quiet} above_220={above_220} rtp_mic_queue_ms={queue_ms} rtp_mic_trimmed_ms={} encoded_packets={packets} encoded_bytes={encoded_bytes}",t0.elapsed().as_millis(),mic.skipped_zero_samples/16);
+                    (samples,energy,peak,quiet,above_220,packets,encoded_bytes)=(0,0,0,0,0,0,0);
+                    report_at=Instant::now();
+                }
             }}}
             if mic.skipped_zero_samples > 0 {
                 eprintln!("ChatGPT: очередь микрофона догнана, выброшено {} мс тишины (порог тишины {:.0})", mic.skipped_zero_samples / 16, mic.quiet_level);
@@ -946,6 +960,19 @@ impl RtcVoice {
                             let _=dc_tx.send_replace(1);
                         }
                         if message.data.len()>4*1024*1024{break;}let Ok(event)=serde_json::from_slice::<Value>(&message.data)else{continue;};let _=ready_tx.send_replace(true);let kind=event["type"].as_str().unwrap_or("");let text=event["item"]["text"].as_str().or_else(||event["delta"].as_str()).unwrap_or("");
+                        // Observe provider boundaries without changing the existing event handling.
+                        let boundary=match kind {
+                            "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>"speech_started",
+                            "input_audio_buffer.speech_stopped"|"session.input_audio.speech_stopped"=>"speech_stopped",
+                            "response.created"|"response.started"|"session.response.created"|"session.response.started"=>"response_started",
+                            "response.done"|"response.completed"|"response.cancelled"|"session.response.done"|"session.response.completed"|"session.response.cancelled"|"response.failed"|"response.incomplete"=>"response_finished",
+                            "output_audio_buffer.started"|"session.output_audio.started"=>"output_started",
+                            "output_audio_buffer.stopped"|"session.output_audio.stopped"=>"output_stopped",
+                            "output_audio_buffer.cleared"=>"output_cleared",
+                            "conversation.item.input_audio_transcription.completed"=>"input_transcript_complete",
+                            "session.closed"=>"closed", _=>"",
+                        };
+                        if !boundary.is_empty(){eprintln!("voice_latency trace={trace} mode=classic stage=rtc_boundary elapsed_ms={} kind={boundary}",t0.elapsed().as_millis());}
                         match kind {
                             "session.started"|"session.created"|"session.updated"=>{
                                 if !logged_ready && matches!(kind, "session.started" | "session.created") {
@@ -962,7 +989,9 @@ impl RtcVoice {
                                 let final_text = event["item"]["text"].as_str().or_else(||event["transcript"].as_str()).or_else(||event["delta"].as_str()).unwrap_or("");
                                 // GPT-Live присылает речь только кусками `added` по ~200 мс, слово может
                                 // разорваться между ними. Без дельт это не итог, а очередной кусок: склеиваем как есть (#66).
-                                if user_deltas || kind.starts_with("conversation.") {
+                                let final_fragment=user_deltas || kind.starts_with("conversation.");
+                                eprintln!("voice_latency trace={trace} mode=classic stage=input_transcript elapsed_ms={} user_chars={} final_fragment={final_fragment}",t0.elapsed().as_millis(),final_text.chars().count());
+                                if final_fragment {
                                     emit_user_final(&services,&event_id,final_text).await;
                                 } else if !final_text.is_empty() {
                                     emit(&services,&event_id,"user",final_text.into()).await;

@@ -1112,6 +1112,13 @@ impl Engine {
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
                 let mut gate = BargeGate::default();
+                let mut diag_raw = crate::chatgpt::DiagLevels::default();
+                let mut diag_epoch = None;
+                let mut diag_start = Instant::now();
+                let mut diag_at = diag_start;
+                let mut diag_frames=0u64;
+                let mut diag_heard=0u64;
+                let mut diag_muted=0u64;
                 for raw in rx {
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
@@ -1143,6 +1150,28 @@ impl Engine {
                     let boost_db = e.store.mic_boost_db();
                     let heard = !muted_input && activity.observe(&input, busy, boost_db);
                     e.input_bg_bits.store(activity.background().to_bits(), Ordering::Relaxed);
+                    if busy || live.is_some() {
+                        let now=Instant::now();
+                        let epoch=e.speech_epoch.load(Ordering::Relaxed);
+                        let trace=live.as_ref().map_or(0,|x|x.diagnostic_trace());
+                        if diag_epoch!=Some(epoch) {
+                            diag_epoch=Some(epoch);
+                            diag_start=now; diag_at=now; diag_frames=0; diag_heard=0; diag_muted=0;
+                            diag_raw=crate::chatgpt::DiagLevels::default();
+                            log::info!("voice_latency trace={trace} mode=classic stage=mic_capture_start elapsed_ms=0 turn={epoch} boost_db={boost_db}");
+                        }
+                        diag_raw.observe(&raw);
+                        diag_frames+=1;
+                        diag_heard+=u64::from(heard);
+                        diag_muted+=u64::from(muted_input);
+                        if now.duration_since(diag_at)>=Duration::from_secs(1) {
+                            let elapsed=now.duration_since(diag_start).as_millis();
+                            diag_raw.report(trace,elapsed,"mic_raw_level");
+                            log::info!("voice_latency trace={trace} mode=classic stage=mic_local_vad elapsed_ms={elapsed} turn={epoch} frames={diag_frames} heard_frames={diag_heard} muted_frames={diag_muted} background={} boost_db={boost_db}",activity.background() as u64);
+                            diag_raw=crate::chatgpt::DiagLevels::default();
+                            diag_at=now; diag_frames=0; diag_heard=0; diag_muted=0;
+                        }
+                    } else {diag_epoch=None;}
                     if heard {
                         let now = Instant::now();
                         e.st.lock().unwrap().input_at = Some(now);
@@ -1490,6 +1519,7 @@ impl Engine {
         let by_word = source == "слово";
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
         let epoch = self.speech_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        log::info!("voice_latency trace=0 mode=classic stage=wake turn={epoch} elapsed_ms=0");
         if by_word {
             self.start_phrase_spot(&clip[clip.len().saturating_sub(RATE / 4)..], epoch);
         }
@@ -2137,9 +2167,25 @@ impl Engine {
         let x = sess.clone().unwrap();
         let out = out.unwrap();
         let mut tick = Instant::now();
+        let trace=x.diagnostic_trace();
+        struct DiagnosticEnd { trace: usize, wake: Instant }
+        impl Drop for DiagnosticEnd {
+            fn drop(&mut self) {
+                log::info!("voice_latency trace={} mode=classic stage=session_end elapsed_ms={}",self.trace,self.wake.elapsed().as_millis());
+            }
+        }
+        let _diagnostic_end=DiagnosticEnd{trace,wake:wake_at};
+        let mut diag_play_at=Instant::now();
+        let mut diag_play=crate::chatgpt::DiagLevels::default();
+        let mut diag_received=0u64;
+        let mut diag_muted=0u64;
+        let mut diag_written=0u64;
+        let mut diag_failed=0u64;
+        log::info!("voice_latency trace={trace} mode=classic stage=play_begin elapsed_ms={} rate={}",wake_at.elapsed().as_millis(),x.rate());
         loop {
             let received = out.recv_timeout(Duration::from_millis(20));
             if x.dialog().take_stop_all() {
+                log::info!("voice_latency trace={trace} mode=classic stage=play_interrupt reason=session_stopped");
                 self.stop("голосовая команда «стоп»");
                 events.ended("stop");
                 return None;
@@ -2191,12 +2237,17 @@ impl Engine {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(pcm) => {
-                    if !x.dialog().muted() {
+                    let samples=pcm.len() as u64;
+                    diag_received+=samples;
+                    let muted=x.dialog().muted();
+                    if muted {diag_muted+=samples;}
+                    if !muted {
                         let is_loud = loud(&pcm);
                         if !self.player.playing() && is_loud {
                             let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
                         }
                         let wrote = self.player.write(&pcm).is_ok();
+                        if wrote {diag_written+=samples;diag_play.observe(&pcm);} else {diag_failed+=samples;}
                         if wrote {
                             let now = Instant::now();
                             if p.engine == "gemini" || p.is_classic() {
@@ -2241,6 +2292,13 @@ impl Engine {
                     }
                 }
             }
+            if diag_play_at.elapsed()>=Duration::from_secs(1) {
+                let elapsed=wake_at.elapsed().as_millis();
+                diag_play.report(trace,elapsed,"play_pcm_level");
+                log::info!("voice_latency trace={trace} mode=classic stage=player_counters elapsed_ms={elapsed} received_samples={diag_received} muted_samples={diag_muted} written_samples={diag_written} dropped_samples={diag_failed}");
+                diag_play=crate::chatgpt::DiagLevels::default();
+                diag_play_at=Instant::now();
+            }
             if x.interrupted() {
                 if speaking {
                     let muted = self.st.lock().unwrap().echo.muted(Instant::now());
@@ -2249,7 +2307,9 @@ impl Engine {
                         if muted { "закрыт от эха" } else { "открыт" }
                     );
                 }
-                while out.try_recv().is_ok(){}
+                let mut drained_samples=0u64;
+                while let Ok(pcm)=out.try_recv(){drained_samples+=pcm.len() as u64;}
+                log::info!("voice_latency trace={trace} mode=classic stage=play_interrupt reason=barge_in drained_samples={drained_samples}");
                 self.player.stop(true);
                 let mut st = self.st.lock().unwrap();
                 st.echo.stopped(Instant::now());
@@ -3376,6 +3436,7 @@ impl Engine {
     /// «Джарвис» посреди ответа: замолчать сразу, слушать новую фразу.
     fn interrupt(&self, sess: &Arc<dyn Session>, prob: f32) {
         log::info!("Джарвис: перебили словом (уверенность {prob:.2}) — замолкаю");
+        log::info!("voice_latency trace={} mode=classic stage=play_interrupt reason=wake_interrupt",sess.diagnostic_trace());
         sess.dialog().mute();
         self.player.stop(true);
         let mut st = self.st.lock().unwrap();
