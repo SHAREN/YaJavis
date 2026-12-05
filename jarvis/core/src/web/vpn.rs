@@ -477,10 +477,133 @@ async fn probe_sub_node(
     (node.id, res)
 }
 
+// Isolated node route only. Keep credentials inside the core, sending them
+// exclusively over verified HTTPS to the existing service endpoints.
+#[derive(Clone)]
+struct AiProbeAuth {
+    gemini: Option<String>,
+    chatgpt: Option<(String, String)>,
+}
+impl AiProbeAuth {
+    fn from_settings(s: &Settings) -> Self {
+        let gemini = s.gemini_keys.iter().find(|k| !k.trim().is_empty())
+            .or_else(|| (!s.gemini_key.trim().is_empty()).then_some(&s.gemini_key)).cloned();
+        let chatgpt = (|| {
+            if s.chatgpt["expires"].as_i64()? <= crate::chatgpt_accounts::now() { return None; }
+            let access = s.chatgpt["access"].as_str()?.to_owned();
+            let account = s.chatgpt["account"].as_str()?.to_owned();
+            if access.is_empty() || account.is_empty() { return None; }
+            Some((access, account))
+        })();
+        Self { gemini, chatgpt }
+    }
+}
+
+fn service_result(status: &str, code: Option<u16>, ms: u64) -> Value {
+    json!({"status":status,"code":code,"ms":ms,"checked_at":crate::chatgpt_accounts::now()})
+}
+
+fn ai_verdict(service: &str, code: u16, body: &[u8], authenticated: bool) -> &'static str {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let error = &v["error"];
+    let reason = error["code"].as_str().or_else(|| v["detail"]["code"].as_str()).unwrap_or("");
+    let message = error["message"].as_str().or_else(|| v["detail"]["message"].as_str())
+        .unwrap_or("").to_ascii_lowercase();
+    let google_location = message.contains("user location is not supported")
+        || message.contains("location is not supported for the api use");
+    let google_reason = error["details"].as_array().is_some_and(|ds| ds.iter().any(|d|
+        matches!(d["reason"].as_str(), Some("LOCATION_NOT_SUPPORTED" | "REGION_NOT_SUPPORTED"))));
+    if matches!(code, 400 | 403 | 451) && (
+        (service == "gemini" && (google_location || google_reason))
+        || (service == "chatgpt" && (reason == "unsupported_country_region_territory"
+            || message.contains("country, region, or territory not supported")
+            || message.contains("unsupported country, region, or territory")))) {
+        return "region_blocked";
+    }
+    if code == 429 { return "rate_limited"; }
+    if code == 401 || (service == "gemini" && gemini_key_invalid(body)) {
+        return "auth_error";
+    }
+    if service == "gemini" && code == 403 && error["status"] == "PERMISSION_DENIED" {
+        return "auth_error";
+    }
+    if code == 200 && authenticated {
+        let valid = if service == "gemini" {
+            v["models"].as_array().is_some_and(|m| !m.is_empty())
+        } else {
+            v["rate_limit"].is_object() || v["rate_limits"].is_object()
+        };
+        if valid { return "available"; }
+    }
+    "unknown"
+}
+
+async fn check_ai(client: &reqwest::Client, service: &str, auth: &AiProbeAuth) -> Value {
+    let started = Instant::now();
+    let (request, authenticated) = match service {
+        "gemini" => {
+            let Some(key) = &auth.gemini else { return service_result("auth_required",None,0); };
+            (client.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
+                .header("x-goog-api-key",key), true)
+        }
+        "chatgpt" => {
+            let request = client.get("https://chatgpt.com/backend-api/wham/usage")
+                .header("Accept","application/json").header("User-Agent","codex-cli");
+            match &auth.chatgpt {
+                Some((token, account)) => (request.bearer_auth(token).header("ChatGPT-Account-Id",account), true),
+                None => (request, false),
+            }
+        }
+        _ => return service_result("unknown",None,0),
+    };
+    let elapsed = || started.elapsed().as_millis() as u64;
+    let Ok(mut response) = request.send().await else {
+        return service_result("network_error",None,elapsed());
+    };
+    let code = response.status().as_u16();
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= 32768 => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Ok(Some(_)) => return service_result("unknown",Some(code),elapsed()),
+            Err(_) => return service_result("network_error",Some(code),elapsed()),
+        }
+    }
+    let status = ai_verdict(service,code,&body,authenticated);
+    service_result(if !authenticated && status == "auth_error" {"auth_required"} else {status},Some(code),elapsed())
+}
+
+fn unavailable_ai(status: &str) -> Value {
+    json!({"gemini":service_result(status,None,0),"chatgpt":service_result(status,None,0)})
+}
+async fn probe_node_ai(provider: Option<crate::plugins::Runtime>, node: &crate::settings::VpnSubNode, auth: &AiProbeAuth) -> Value {
+    if !node.supported { return unavailable_ai("unsupported"); }
+    let Some(provider) = provider else { return unavailable_ai("probe_unavailable"); };
+    let Ok(lease) = provider.request("vpn.probe_open",json!({"link":node.link}),Duration::from_secs(5)).await else {
+        return unavailable_ai("probe_unavailable");
+    };
+    let Some(id) = lease["id"].as_str() else { return unavailable_ai("probe_unavailable"); };
+    let result = match serde_json::from_value::<crate::vpn::Tunnel>(lease["route"].clone()) {
+        Ok(tunnel) if tunnel.valid() => {
+            match route_client(&Route::Tunnel(tunnel),PROBE_TIMEOUT) {
+                Ok(client) => {
+                    let (gemini,chatgpt) = tokio::join!(check_ai(&client,"gemini",auth),check_ai(&client,"chatgpt",auth));
+                    json!({"gemini":gemini,"chatgpt":chatgpt})
+                }
+                Err(_) => unavailable_ai("probe_unavailable"),
+            }
+        }
+        _ => unavailable_ai("probe_unavailable"),
+    };
+    let _ = provider.request("vpn.probe_close",json!({"id":id}),Duration::from_secs(3)).await;
+    result
+}
+
 pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
-    let filter: Option<HashSet<String>> = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("node_ids").and_then(Value::as_array).cloned())
+    let input = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+    let check_services = input["check_services"].as_bool().unwrap_or(false);
+    let filter: Option<HashSet<String>> = input.get("node_ids").and_then(Value::as_array).cloned()
         .map(|arr| {
             arr.into_iter()
                 .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
@@ -500,14 +623,24 @@ pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, b
         .filter(|n| filter.as_ref().is_none_or(|f| f.contains(&n.id)))
         .collect();
     let provider = crate::vpn::vpn_provider(&app.plugins).ok();
-    let sem = Arc::new(Semaphore::new(4));
+    // Keep service scans bounded on small stations. The UI sends two nodes at a time.
+    if check_services && targets.len() > 2 {
+        return bad("Проверяйте AI-сервисы не более чем на двух узлах за запрос");
+    }
+    let auth = check_services.then(|| app.store.with(AiProbeAuth::from_settings));
+    let sem = Arc::new(Semaphore::new(if check_services { 2 } else { 4 }));
     let mut set = tokio::task::JoinSet::new();
     for node in targets {
         let permit = sem.clone();
         let prov = provider.clone();
+        let auth = auth.clone();
         set.spawn(async move {
             let _guard = permit.acquire_owned().await.ok();
-            probe_sub_node(prov, node).await
+            let (id, mut result) = probe_sub_node(prov.clone(),node.clone()).await;
+            if let Some(auth) = auth {
+                result["services"] = probe_node_ai(prov,&node,&auth).await;
+            }
+            (id,result)
         });
     }
     let mut results = Map::new();
@@ -694,6 +827,68 @@ mod tests {
         assert_eq!(server_err["error"], "ответ 500");
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ai_probe_uses_remote_dns_and_fails_closed_when_proxy_refuses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let route = Route::Tunnel(crate::vpn::Tunnel {
+            socks: address.to_string(), user:"test-user".into(), pass:"test-password".into(),
+            ..Default::default()
+        });
+        let client = route_client(&route, Duration::from_secs(3)).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = [0;2];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello[0],5);
+            let mut methods = vec![0; hello[1] as usize];
+            stream.read_exact(&mut methods).await.unwrap();
+            assert!(methods.contains(&2));
+            stream.write_all(&[5,2]).await.unwrap();
+            let mut auth = [0;2]; stream.read_exact(&mut auth).await.unwrap();
+            assert_eq!(auth[0],1);
+            let mut user = vec![0;auth[1] as usize]; stream.read_exact(&mut user).await.unwrap();
+            let len = stream.read_u8().await.unwrap();
+            let mut pass = vec![0;len as usize]; stream.read_exact(&mut pass).await.unwrap();
+            assert_eq!(user,b"test-user"); assert_eq!(pass,b"test-password");
+            stream.write_all(&[1,0]).await.unwrap();
+            let mut header = [0;4]; stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header,[5,1,0,3]);
+            let len = stream.read_u8().await.unwrap();
+            let mut host = vec![0;len as usize]; stream.read_exact(&mut host).await.unwrap();
+            assert_eq!(host,b"generativelanguage.googleapis.com");
+            assert_eq!(stream.read_u16().await.unwrap(),443);
+            stream.write_all(&[5,5,0,1,0,0,0,0,0,0]).await.unwrap();
+        });
+        let auth = AiProbeAuth{gemini:Some("synthetic-key".into()),chatgpt:None};
+        let result = check_ai(&client,"gemini",&auth).await;
+        assert_eq!(result["status"],"network_error");
+        assert!(!result.to_string().contains("synthetic-key"));
+        tokio::time::timeout(Duration::from_secs(3),server).await.unwrap().unwrap();
+        let missing = AiProbeAuth{gemini:None,chatgpt:None};
+        assert_eq!(check_ai(&client,"gemini",&missing).await["status"],"auth_required");
+    }
+
+    #[test]
+    fn ai_region_verdict_requires_explicit_evidence() {
+        let g = |code,body: &str| ai_verdict("gemini",code,body.as_bytes(),true);
+        let c = |code,body: &str| ai_verdict("chatgpt",code,body.as_bytes(),true);
+        assert_eq!(g(400,r#"{"error":{"status":"FAILED_PRECONDITION","message":"User location is not supported for the API use"}}"#),"region_blocked");
+        assert_eq!(g(400,r#"{"error":{"message":"API key not valid"}}"#),"auth_error");
+        assert_eq!(g(403,r#"{"error":{"status":"PERMISSION_DENIED"}}"#),"auth_error");
+        assert_eq!(g(200,r#"{"models":[{"name":"test"}]}"#),"available");
+        assert_eq!(g(200,r#"{"models":[]}"#),"unknown");
+        assert_eq!(c(403,r#"{"error":{"code":"unsupported_country_region_territory"}}"#),"region_blocked");
+        assert_eq!(c(403,r#"{"detail":{"code":"unsupported_country_region_territory"}}"#),"region_blocked");
+        assert_eq!(c(403,"<html>Cloudflare challenge</html>"),"unknown");
+        assert_eq!(c(401,"{}"),"auth_error");
+        assert_eq!(c(429,"{}"),"rate_limited");
+        assert_eq!(c(200,r#"{"rate_limit":{}}"#),"available");
+        assert_eq!(ai_verdict("chatgpt",200,br#"{"rate_limit":{}}"#,false),"unknown");
+        assert_eq!(c(503,"{}"),"unknown");
+        assert!(!service_result("unknown",Some(403),123).to_string().contains("token"));
     }
 
     #[tokio::test]

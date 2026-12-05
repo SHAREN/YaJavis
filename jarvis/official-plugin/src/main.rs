@@ -112,6 +112,10 @@ impl Provider {
             (Self::Vpn(_), "vpn.validate") => jarvis_vpn::Vpn::validate(params),
             #[cfg(feature = "vpn")]
             (Self::Vpn(_), "vpn.probe") => jarvis_vpn::Vpn::probe(params).await,
+            #[cfg(feature = "vpn")]
+            (Self::Vpn(plugin), "vpn.probe_open") => plugin.probe_open(params).await,
+            #[cfg(feature = "vpn")]
+            (Self::Vpn(plugin), "vpn.probe_close") => plugin.probe_close(params),
             #[cfg(feature = "youtube")]
             (Self::Youtube(plugin), "music") => plugin.music(params).await,
             #[cfg(feature = "youtube")]

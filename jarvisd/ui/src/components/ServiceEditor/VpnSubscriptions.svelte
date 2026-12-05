@@ -15,6 +15,23 @@
   let expanded = $state({});
   let filters = $state({});
   let sortLatency = $state({});
+  let scanProgress = $state({});
+  let scanRunning = $state(false);
+  const serviceLabels = {
+    available: "доступен", region_blocked: "регион заблокирован",
+    auth_required: "нужна авторизация", auth_error: "ошибка авторизации",
+    rate_limited: "лимит запросов", network_error: "нет ответа",
+    unsupported: "не поддерживается", probe_unavailable: "тест недоступен",
+    unknown: "не определено"
+  };
+  function serviceLabel(result) { return serviceLabels[result?.status] || "не проверен"; }
+  function serviceClass(result) {
+    return result?.status === "available" ? styles.ok : result?.status === "region_blocked" ? styles.bad : styles.warn;
+  }
+  function serviceTitle(result) {
+    if (!result) return "Проверка ещё не выполнялась";
+    return [serviceLabel(result), result.code ? `HTTP ${result.code}` : "", result.checked_at ? formatUpdated(result.checked_at) : ""].filter(Boolean).join(" · ");
+  }
 
   function formatUpdated(ts) {
     if (!ts) return "";
@@ -110,13 +127,23 @@
   }
 
   async function pingSub(sub) {
-    if (busySub[sub.id]) return;
+    if (busySub[sub.id] || scanRunning) return;
+    scanRunning = true;
     busySub = { ...busySub, [sub.id]: "ping" };
     expanded = { ...expanded, [sub.id]: true };
+    const nodes = sub.nodes || [];
+    const results = {};
+    pingResults = { ...pingResults, [sub.id]: {} };
+    scanProgress = { ...scanProgress, [sub.id]: { done: 0, total: nodes.length } };
     try {
-      const res = await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/ping`, {});
-      const results = res.results || {};
-      pingResults = { ...pingResults, [sub.id]: results };
+      for (let i = 0; i < nodes.length; i += 2) {
+        const res = await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/ping`, {
+          node_ids: nodes.slice(i, i + 2).map(n => n.id), check_services: true
+        });
+        Object.assign(results, res.results || {});
+        pingResults = { ...pingResults, [sub.id]: { ...results } };
+        scanProgress = { ...scanProgress, [sub.id]: { done: Math.min(i + 2, nodes.length), total: nodes.length } };
+      }
       const entries = Object.values(results);
       const okCount = entries.filter((x) => x.ok).length;
       toast(`Проверка завершена: доступно ${okCount} из ${entries.length}`);
@@ -124,8 +151,10 @@
       toast(error.message, true);
     } finally {
       busySub = { ...busySub, [sub.id]: "" };
+      scanRunning = false;
     }
   }
+
 
   async function removeSub(sub) {
     if (busySub[sub.id] || !confirm(`Удалить подписку «${sub.name}»?`)) return;
@@ -198,6 +227,7 @@
       <input type="checkbox" bind:checked={sendHwid} disabled={adding} />
       <span>Отправлять HWID устройства (для подписок с лимитом устройств)</span>
     </label>
+    <small class="muted">AI-проверка использует текущие настройки авторизации, не переключает активный VPN и не запускает генерацию. Доступность API не гарантирует работу голосового канала.</small>
     <small class="muted">Поддерживаются Base64 и обычный список <code>vless://</code>. Ссылка и ключи хранятся только на колонке и скрыты в диагностике.</small>
   </form>
 
@@ -225,8 +255,8 @@
               <button type="button" class="btn sm" disabled={Boolean(busy)} onclick={() => refreshSub(sub)}>
                 {#if busy === "refresh"}<span class="spin"></span>{:else}{@html icon("refresh")}{/if}Обновить
               </button>
-              <button type="button" class="btn sm" disabled={Boolean(busy) || !nodes.length} onclick={() => pingSub(sub)}>
-                {#if busy === "ping"}<span class="spin"></span>Проверяю…{:else}Проверить узлы{/if}
+              <button type="button" class="btn sm" disabled={Boolean(busy) || scanRunning || !nodes.length} onclick={() => pingSub(sub)}>
+                {#if busy === "ping"}<span class="spin"></span>Проверяю {scanProgress[sub.id]?.done ?? 0}/{nodes.length}{:else}Проверить узлы и AI{/if}
               </button>
               <button type="button" class="btn sm ghost danger" disabled={Boolean(busy)} onclick={() => removeSub(sub)} aria-label={`Удалить подписку ${sub.name}`}>
                 {@html icon("trash")}
@@ -305,6 +335,12 @@
                     <small class={styles.nodeMeta}>
                       {node.host}:{node.port} · {node.network || "tcp"} + {node.security || "none"}{#if node.sni} · {node.sni}{/if}
                     </small>
+                    {#if node.supported}
+                      <div class={styles.serviceStatus}>
+                        <span class={[styles.pill, serviceClass(ping?.services?.gemini)]} title={serviceTitle(ping?.services?.gemini)}>Gemini API: {serviceLabel(ping?.services?.gemini)}</span>
+                        <span class={[styles.pill, serviceClass(ping?.services?.chatgpt)]} title={serviceTitle(ping?.services?.chatgpt)}>ChatGPT: {serviceLabel(ping?.services?.chatgpt)}</span>
+                      </div>
+                    {/if}
                     {#if !node.supported && node.error}
                       <span class={styles.nodeErr}>{node.error}</span>
                     {/if}
