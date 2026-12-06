@@ -66,6 +66,7 @@ pub struct Web {
     wake_update:Arc<tokio::sync::Mutex<()>>,
     vpn_ai_cache: vpn_cache::Cache,
     vpn_ai_scan: tokio::sync::Mutex<()>,
+    vpn_ping_scan: tokio::sync::Mutex<()>,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
 }
@@ -88,6 +89,7 @@ impl Web {
         Arc::new(Web {
             store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater,
             vpn_ai_cache, vpn_ai_scan: tokio::sync::Mutex::new(()),
+            vpn_ping_scan: tokio::sync::Mutex::new(()),
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(), started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),

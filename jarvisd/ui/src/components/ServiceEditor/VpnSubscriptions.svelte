@@ -13,6 +13,7 @@
   let busySub = $state({});
   let selecting = $state("");
   let pingResults = $state({});
+  let aiResults = $state({});
   let expanded = $state({});
   let filters = $state({});
   let sortLatency = $state({});
@@ -27,7 +28,7 @@
     const epoch = scanEpoch;
     try {
       const result = await api("GET", "/api/vpn/ai-checks");
-      if (!scanRunning && epoch === scanEpoch) pingResults = result.results || {};
+      if (!scanRunning && epoch === scanEpoch) aiResults = result.results || {};
     } catch { /* keep last visible results on transient panel error */ }
     finally { polling = false; }
   }
@@ -50,9 +51,12 @@
     if (h < 24) return `${h} ч назад`;
     return `${Math.floor(h / 24)} дн назад`;
   }
+  function remembered(result) {
+    return result?.confirmed || result;
+  }
   function confirmedText(result) {
     if (!result?.confirmed || result.status === "available" || result.status === "region_blocked") return "";
-    return `Последнее подтверждение: ${serviceLabel(result.confirmed)} · ${age(result.confirmed.checked_at)}`;
+    return `Последняя попытка: ${serviceLabel(result)} · ${age(result.checked_at)}`;
   }
   const serviceLabels = {
     available: "доступен", region_blocked: "регион заблокирован",
@@ -163,28 +167,32 @@
     }
   }
 
-  async function pingSub(sub) {
+  async function pingSub(sub, checkServices = false) {
     if (busySub[sub.id] || scanRunning) return;
     scanRunning = true;
     scanEpoch++;
-    busySub = { ...busySub, [sub.id]: "ping" };
+    busySub = { ...busySub, [sub.id]: checkServices ? "ai" : "ping" };
     expanded = { ...expanded, [sub.id]: true };
-    const nodes = sub.nodes || [];
+    const nodes = checkServices ? (sub.nodes || []).filter(n => n.supported) : (sub.nodes || []);
+    const batchSize = checkServices ? 2 : 8;
     const results = {};
-    const previous = { ...(pingResults[sub.id] || {}) };
     scanProgress = { ...scanProgress, [sub.id]: { done: 0, total: nodes.length } };
     try {
-      for (let i = 0; i < nodes.length; i += 2) {
+      for (let i = 0; i < nodes.length; i += batchSize) {
         const res = await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/ping`, {
-          node_ids: nodes.slice(i, i + 2).map(n => n.id), check_services: true
+          node_ids: nodes.slice(i, i + batchSize).map(n => n.id), check_services: checkServices
         });
         Object.assign(results, res.results || {});
-        pingResults = { ...pingResults, [sub.id]: { ...previous, ...results } };
-        scanProgress = { ...scanProgress, [sub.id]: { done: Math.min(i + 2, nodes.length), total: nodes.length } };
+        if (checkServices) {
+          aiResults = { ...aiResults, [sub.id]: { ...(aiResults[sub.id] || {}), ...results } };
+        } else {
+          pingResults = { ...pingResults, [sub.id]: { ...(pingResults[sub.id] || {}), ...results } };
+        }
+        scanProgress = { ...scanProgress, [sub.id]: { done: Math.min(i + batchSize, nodes.length), total: nodes.length } };
       }
       const entries = Object.values(results);
-      const okCount = entries.filter((x) => x.ok).length;
-      toast(`Проверка завершена: доступно ${okCount} из ${entries.length}`);
+      if (checkServices) toast(`AI: проверено ${entries.length} узлов`);
+      else toast(`TCP-пинг: доступно ${entries.filter(x => x.ok).length} из ${entries.length}`);
     } catch (error) {
       toast(error.message, true);
     } finally {
@@ -220,6 +228,9 @@
       const nextPing = { ...pingResults };
       delete nextPing[sub.id];
       pingResults = nextPing;
+      const nextAI = { ...aiResults };
+      delete nextAI[sub.id];
+      aiResults = nextAI;
       toast("Подписка удалена");
       await refresh();
     } catch (error) {
@@ -283,7 +294,7 @@
       <input type="checkbox" bind:checked={sendHwid} disabled={adding} />
       <span>Отправлять HWID устройства (для подписок с лимитом устройств)</span>
     </label>
-    <small class="muted">AI-проверка автоматически обновляется примерно раз в час, даже при закрытой панели. Результаты сохраняются после перезагрузки. Во время диалога фоновая проверка откладывается. Доступность API не гарантирует работу голосового канала.</small>
+    <small class="muted">Пинг — только TCP-соединение с сервером. Gemini API и ChatGPT проверяются в фоне примерно раз в 4 часа, даже при закрытой панели. Последние подтверждённые статусы сохраняются после перезагрузки. Во время диалога фоновая проверка откладывается.</small>
     <small class="muted">Поддерживаются Base64 и обычный список <code>vless://</code>. Ссылка и ключи хранятся только на колонке и скрыты в диагностике.</small>
   </form>
 
@@ -312,7 +323,10 @@
                 {#if busy === "refresh"}<span class="spin"></span>{:else}{@html icon("refresh")}{/if}Обновить
               </button>
               <button type="button" class="btn sm" disabled={Boolean(busy) || scanRunning || !nodes.length} onclick={() => pingSub(sub)}>
-                {#if busy === "ping"}<span class="spin"></span>Проверяю {scanProgress[sub.id]?.done ?? 0}/{nodes.length}{:else}Проверить узлы и AI{/if}
+                {#if busy === "ping"}<span class="spin"></span>Пинг {scanProgress[sub.id]?.done ?? 0}/{nodes.length}{:else}Проверить пинг{/if}
+              </button>
+              <button type="button" class="btn sm ghost" disabled={Boolean(busy) || scanRunning || !nodes.some(n => n.supported)} onclick={() => pingSub(sub, true)}>
+                {#if busy === "ai"}<span class="spin"></span>AI {scanProgress[sub.id]?.done ?? 0}/{scanProgress[sub.id]?.total ?? 0}{:else}Перепроверить регионы AI{/if}
               </button>
               <button type="button" class="btn sm ghost danger" disabled={Boolean(busy)} onclick={() => removeSub(sub)} aria-label={`Удалить подписку ${sub.name}`}>
                 {@html icon("trash")}
@@ -378,6 +392,7 @@
             <div class={styles.nodes}>
               {#each filtered as node (node.id)}
                 {@const ping = resMap[node.id]}
+                {@const ai = aiResults[sub.id]?.[node.id]}
                 {@const busySelect = selecting === `${sub.id}:${node.id}`}
                 <div class={[styles.node, { [styles.active]: node.active, [styles.disabled]: !node.supported }]}>
                   <div class={styles.nodeInfo}>
@@ -402,13 +417,15 @@
                     </small>
                     {#if node.supported}
                       <div class={styles.serviceStatus}>
-                        <span class={[styles.pill, serviceClass(ping?.services?.gemini)]} title={serviceTitle(ping?.services?.gemini)}>Gemini API: {serviceLabel(ping?.services?.gemini)}</span>
-                        {#if confirmedText(ping?.services?.gemini)}<small class={styles.nodeMeta}>Gemini: {confirmedText(ping?.services?.gemini)}</small>{/if}
-                        <span class={[styles.pill, serviceClass(ping?.services?.chatgpt)]} title={serviceTitle(ping?.services?.chatgpt)}>ChatGPT: {serviceLabel(ping?.services?.chatgpt)}</span>
-                        {#if confirmedText(ping?.services?.chatgpt)}<small class={styles.nodeMeta}>ChatGPT: {confirmedText(ping?.services?.chatgpt)}</small>{/if}
+                        <span class={[styles.pill, serviceClass(remembered(ai?.services?.gemini))]} title={serviceTitle(remembered(ai?.services?.gemini))}>Gemini API: {serviceLabel(remembered(ai?.services?.gemini))}</span>
+                        {#if ai?.services?.gemini}<small class={styles.nodeMeta}>{age(remembered(ai.services.gemini).checked_at)}</small>{/if}
+                        {#if confirmedText(ai?.services?.gemini)}<small class={styles.nodeMeta}>Gemini: {confirmedText(ai?.services?.gemini)}</small>{/if}
+                        <span class={[styles.pill, serviceClass(remembered(ai?.services?.chatgpt))]} title={serviceTitle(remembered(ai?.services?.chatgpt))}>ChatGPT: {serviceLabel(remembered(ai?.services?.chatgpt))}</span>
+                        {#if ai?.services?.chatgpt}<small class={styles.nodeMeta}>{age(remembered(ai.services.chatgpt).checked_at)}</small>{/if}
+                        {#if confirmedText(ai?.services?.chatgpt)}<small class={styles.nodeMeta}>ChatGPT: {confirmedText(ai?.services?.chatgpt)}</small>{/if}
                       </div>
                     {/if}
-                    {#if node.supported}<small class={styles.nodeMeta} title={formatUpdated(ping?.checked_at)}>{ping?.checked_at ? "Проверено " + age(ping.checked_at) : "Ещё не проверен"}</small>{/if}
+                    {#if node.supported}<small class={styles.nodeMeta} title={formatUpdated(ai?.checked_at)}>{ai?.checked_at ? "AI: последняя попытка " + age(ai.checked_at) : "AI: ещё не проверен"}</small>{/if}
                     {#if !node.supported && node.error}
                       <span class={styles.nodeErr}>{node.error}</span>
                     {/if}

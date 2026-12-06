@@ -496,48 +496,9 @@ async fn tcp_latency(host: &str, port: u16, timeout: Duration) -> Value {
     }
 }
 
-async fn probe_sub_node(
-    provider: Option<crate::plugins::Runtime>,
-    node: crate::settings::VpnSubNode,
-) -> (String, Value) {
-    if !node.supported {
-        return (
-            node.id,
-            json!({
-                "ok": false,
-                "error": if node.error.is_empty() { "не поддерживается".to_string() } else { node.error },
-            }),
-        );
-    }
-    if let Some(p) = provider {
-        match p
-            .request(
-                "vpn.probe",
-                json!({"link": node.link, "timeout_ms": 5000}),
-                Duration::from_secs(6),
-            )
-            .await
-        {
-            Ok(val) => {
-                let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                let mut res = json!({"ok": ok});
-                if let Some(ms) = val.get("ms").and_then(Value::as_u64) {
-                    res["ms"] = json!(ms);
-                }
-                if let Some(mode) = val.get("mode").and_then(Value::as_str) {
-                    res["mode"] = json!(mode);
-                }
-                if let Some(err) = val.get("error").and_then(Value::as_str)
-                    && !err.is_empty()
-                {
-                    res["error"] = json!(sanitize_sub_error(err.to_string(), &node.link));
-                }
-                return (node.id, res);
-            }
-            Err(_) => {}
-        }
-    }
-    let res = tcp_latency(&node.host, node.port, Duration::from_secs(4)).await;
+// Fast TCP reachability only: no TLS/VLESS handshake, VPN lease or AI request.
+async fn ping_sub_node(node: crate::settings::VpnSubNode) -> (String, Value) {
+    let res = tcp_latency(&node.host, node.port, Duration::from_secs(3)).await;
     (node.id, res)
 }
 
@@ -677,22 +638,34 @@ fn save_ai_results(app: &App, sub_id: &str, results: &Map<String,Value>) {
     }
 }
 
-async fn probe_batch(app: &App, targets: Vec<crate::settings::VpnSubNode>, check_services: bool) -> Map<String,Value> {
-    let provider = crate::vpn::vpn_provider(&app.plugins).ok();
-    let auth = check_services.then(|| app.store.with(AiProbeAuth::from_settings));
-    let sem = Arc::new(Semaphore::new(if check_services { 2 } else { 4 }));
+async fn ping_batch(targets: Vec<crate::settings::VpnSubNode>) -> Map<String,Value> {
+    let sem = Arc::new(Semaphore::new(8));
     let mut set = tokio::task::JoinSet::new();
     for node in targets {
         let permit = sem.clone();
+        set.spawn(async move {
+            let _guard = permit.acquire_owned().await.ok();
+            ping_sub_node(node).await
+        });
+    }
+    let mut results = Map::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((id,res)) = joined { results.insert(id,res); }
+    }
+    results
+}
+
+// No additional connectivity probe: the two service requests already exercise the tunnel.
+async fn probe_ai_batch(app: &App, targets: Vec<crate::settings::VpnSubNode>) -> Map<String,Value> {
+    let provider = crate::vpn::vpn_provider(&app.plugins).ok();
+    let auth = app.store.with(AiProbeAuth::from_settings);
+    let mut set = tokio::task::JoinSet::new();
+    for node in targets {
         let prov = provider.clone();
         let auth = auth.clone();
         set.spawn(async move {
-            let _guard = permit.acquire_owned().await.ok();
-            let (id, mut result) = probe_sub_node(prov.clone(),node.clone()).await;
-            if let Some(auth) = auth {
-                result["services"] = probe_node_ai(prov,&node,&auth).await;
-            }
-            (id,result)
+            let services = probe_node_ai(prov,&node,&auth).await;
+            (node.id, json!({"services":services}))
         });
     }
     let mut results = Map::new();
@@ -714,7 +687,7 @@ pub fn automatic_ai_checks(app: App) -> tokio::task::JoinHandle<()> {
                 if let Ok(_guard) = app.vpn_ai_scan.try_lock() {
                     let due = app.store.with(|s| app.vpn_ai_cache.due(s,now as u64));
                     if let Some((id,nodes)) = due {
-                        let results = probe_batch(&app,nodes,true).await;
+                        let results = probe_ai_batch(&app,nodes).await;
                         save_ai_results(&app,&id,&results);
                     }
                 }
@@ -755,15 +728,20 @@ pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, b
     if check_services && targets.len() > 2 {
         return bad("Проверяйте AI-сервисы не более чем на двух узлах за запрос");
     }
-    let _guard = app.vpn_ai_scan.lock().await;
-    let mut results = probe_batch(&app,targets,check_services).await;
-    if check_services {
+    let results = if check_services {
+        let _guard = app.vpn_ai_scan.lock().await;
+        let mut results = probe_ai_batch(&app,targets).await;
         save_ai_results(&app,&id,&results);
         let cached = app.store.with(|s| app.vpn_ai_cache.view(s));
         for (node_id,result) in results.iter_mut() {
             if let Some(entry) = cached[&id].get(node_id) { *result = entry.clone(); }
         }
-    }
+        results
+    } else {
+        // TCP ping never queues behind slow regional checks and never writes their cache.
+        let _guard = app.vpn_ping_scan.lock().await;
+        ping_batch(targets).await
+    };
     super::reply(StatusCode::OK, json!({"ok": true, "results": Value::Object(results)}))
 }
 
@@ -1007,11 +985,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_latency_and_probe_sub_node_never_expose_links() {
+    async fn tcp_ping_only_and_never_exposes_links() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept = tokio::spawn(async move {
-            let _ = listener.accept().await;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut byte = [0;1];
+            // A ping closes immediately without sending TLS, VLESS or HTTP bytes.
+            assert_eq!(stream.read(&mut byte).await.unwrap(),0);
         });
 
         let secret_link = format!(
@@ -1030,13 +1011,14 @@ mod tests {
             supported: true,
             error: String::new(),
         };
-        let (nid, res) = probe_sub_node(None, node).await;
+        let (nid, res) = ping_sub_node(node).await;
+        assert!(res.get("services").is_none());
         assert_eq!(nid, "node1");
         assert_eq!(res["ok"], true);
         assert!(res["ms"].is_u64());
         assert_eq!(res["mode"], "tcp");
         assert!(!res.to_string().contains("secret-uuid-999"));
         assert!(!res.to_string().contains("vless://"));
-        let _ = accept.await;
+        tokio::time::timeout(Duration::from_secs(2),accept).await.unwrap().unwrap();
     }
 }
