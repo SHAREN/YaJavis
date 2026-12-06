@@ -1052,6 +1052,15 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// Переносы старых форматов. true — файл надо переписать.
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
+    // The classic core no longer supports the experimental native transport.
+    // Retire only its known legacy selector during the normal settings migration.
+    // The local bridge treats an absent selector as stock Alice routing.
+    if matches!(s.extra.get("voice_mode").and_then(Value::as_str),
+        Some("classic" | "native_replacement" | "alice_only")) {
+        s.extra.remove("voice_mode");
+        dirty = true;
+        log::info!("voice_mode_migration: classic core retired legacy selector");
+    }
     if s.session_key.is_empty() {
         s.session_key = rand_hex(32);
     }
@@ -1171,6 +1180,24 @@ mod tests {
         assert_eq!(restored.city, "Test City");
         assert_eq!(restored.session_key, key);
         assert!(!seed.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn classic_core_retires_legacy_voice_selector_without_losing_other_settings() {
+        let dir = std::env::temp_dir().join(format!("jarvis-classic-migration-{}", rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        fs::write(&p, r#"{"voice_mode":"native_replacement","auto_once":1,"place_moved":true,"vol_scale":2,"gemini4_added":true,"session_key":"fixture-key","city":"Fixture","future_setting":{"value":17}}"#).unwrap();
+        let st = Store::open(&p).unwrap();
+        assert_eq!(st.get().session_key, "fixture-key");
+        let v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        assert!(v.get("voice_mode").is_none());
+        assert_eq!(v["future_setting"]["value"], 17);
+        assert_eq!(v["city"], "Fixture");
+        assert_eq!(v["session_key"], "fixture-key");
+        let reopened = Store::open(&p).unwrap();
+        assert!(reopened.get().extra.get("voice_mode").is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 
