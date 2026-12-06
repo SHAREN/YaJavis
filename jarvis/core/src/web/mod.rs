@@ -29,6 +29,7 @@ mod talk;
 mod ui;
 mod update;
 mod vpn;
+mod vpn_cache;
 
 use crate::{plugins::Host, settings::Store, vpn::Proxy};
 use axum::{
@@ -63,6 +64,8 @@ pub struct Web {
     pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
+    vpn_ai_cache: vpn_cache::Cache,
+    vpn_ai_scan: tokio::sync::Mutex<()>,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
 }
@@ -81,8 +84,10 @@ impl Web {
     ) -> App {
         let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
+        let vpn_ai_cache = vpn_cache::Cache::new(&data_dir);
         Arc::new(Web {
             store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater,
+            vpn_ai_cache, vpn_ai_scan: tokio::sync::Mutex::new(()),
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(), started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
@@ -229,6 +234,7 @@ pub fn router(app: App) -> Router {
         .route("/api/vpn/subscriptions/{id}/select", post(vpn::select_subscription_node))
         .route("/api/vpn/subscriptions/{id}/fingerprint", post(vpn::subscription_fingerprint))
         .route("/api/vpn/subscriptions/{id}/ping", post(vpn::ping_subscription))
+        .route("/api/vpn/ai-checks", get(vpn::cached_ai_checks))
         .route("/api/test/net", post(vpn::test_net))
         .route("/api/memory", get(memory::get).put(memory::put))
         .route("/api/memory/month", put(memory::month))
@@ -376,6 +382,7 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
         jarvis_station::atomic(ready_path, format!("{} {}", std::process::id(), crate::version()).as_bytes())?;
     }
     update::automatic(app.clone());
+    let _vpn_ai_monitor = vpn::automatic_ai_checks(app.clone());
     if fallback {
         log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http://<ip колонки>:{port}");
     } else {

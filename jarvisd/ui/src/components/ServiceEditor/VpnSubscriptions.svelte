@@ -1,4 +1,5 @@
 <script>
+  import { onMount } from "svelte";
   import { api, icon, toast } from "#helpers/core.js";
   import styles from "./VpnSubscriptions.module.css";
 
@@ -17,6 +18,42 @@
   let sortLatency = $state({});
   let scanProgress = $state({});
   let scanRunning = $state(false);
+  let now = $state(Math.floor(Date.now() / 1000));
+  let polling = false;
+  let scanEpoch = 0;
+  async function refreshChecks() {
+    if (polling || scanRunning) return;
+    polling = true;
+    const epoch = scanEpoch;
+    try {
+      const result = await api("GET", "/api/vpn/ai-checks");
+      if (!scanRunning && epoch === scanEpoch) pingResults = result.results || {};
+    } catch { /* keep last visible results on transient panel error */ }
+    finally { polling = false; }
+  }
+  onMount(() => {
+    refreshChecks();
+    const timer = setInterval(() => {
+      now = Math.floor(Date.now() / 1000);
+      if (!document.hidden) refreshChecks();
+    }, 60000);
+    const visible = () => { if (!document.hidden) { now = Math.floor(Date.now()/1000); refreshChecks(); } };
+    document.addEventListener("visibilitychange", visible);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange",visible); };
+  });
+  function age(ts) {
+    if (!ts) return "ещё не проверен";
+    const m = Math.max(0, Math.floor((now - ts) / 60));
+    if (m === 0) return "только что";
+    if (m < 60) return `${m} мин назад`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h} ч назад`;
+    return `${Math.floor(h / 24)} дн назад`;
+  }
+  function confirmedText(result) {
+    if (!result?.confirmed || result.status === "available" || result.status === "region_blocked") return "";
+    return `Последнее подтверждение: ${serviceLabel(result.confirmed)} · ${age(result.confirmed.checked_at)}`;
+  }
   const serviceLabels = {
     available: "доступен", region_blocked: "регион заблокирован",
     auth_required: "нужна авторизация", auth_error: "ошибка авторизации",
@@ -129,11 +166,12 @@
   async function pingSub(sub) {
     if (busySub[sub.id] || scanRunning) return;
     scanRunning = true;
+    scanEpoch++;
     busySub = { ...busySub, [sub.id]: "ping" };
     expanded = { ...expanded, [sub.id]: true };
     const nodes = sub.nodes || [];
     const results = {};
-    pingResults = { ...pingResults, [sub.id]: {} };
+    const previous = { ...(pingResults[sub.id] || {}) };
     scanProgress = { ...scanProgress, [sub.id]: { done: 0, total: nodes.length } };
     try {
       for (let i = 0; i < nodes.length; i += 2) {
@@ -141,7 +179,7 @@
           node_ids: nodes.slice(i, i + 2).map(n => n.id), check_services: true
         });
         Object.assign(results, res.results || {});
-        pingResults = { ...pingResults, [sub.id]: { ...results } };
+        pingResults = { ...pingResults, [sub.id]: { ...previous, ...results } };
         scanProgress = { ...scanProgress, [sub.id]: { done: Math.min(i + 2, nodes.length), total: nodes.length } };
       }
       const entries = Object.values(results);
@@ -152,6 +190,8 @@
     } finally {
       busySub = { ...busySub, [sub.id]: "" };
       scanRunning = false;
+      now = Math.floor(Date.now()/1000);
+      await refreshChecks();
     }
   }
 
@@ -243,7 +283,7 @@
       <input type="checkbox" bind:checked={sendHwid} disabled={adding} />
       <span>Отправлять HWID устройства (для подписок с лимитом устройств)</span>
     </label>
-    <small class="muted">AI-проверка использует текущие настройки авторизации, не переключает активный VPN и не запускает генерацию. Доступность API не гарантирует работу голосового канала.</small>
+    <small class="muted">AI-проверка автоматически обновляется примерно раз в час, даже при закрытой панели. Результаты сохраняются после перезагрузки. Во время диалога фоновая проверка откладывается. Доступность API не гарантирует работу голосового канала.</small>
     <small class="muted">Поддерживаются Base64 и обычный список <code>vless://</code>. Ссылка и ключи хранятся только на колонке и скрыты в диагностике.</small>
   </form>
 
@@ -363,9 +403,12 @@
                     {#if node.supported}
                       <div class={styles.serviceStatus}>
                         <span class={[styles.pill, serviceClass(ping?.services?.gemini)]} title={serviceTitle(ping?.services?.gemini)}>Gemini API: {serviceLabel(ping?.services?.gemini)}</span>
+                        {#if confirmedText(ping?.services?.gemini)}<small class={styles.nodeMeta}>Gemini: {confirmedText(ping?.services?.gemini)}</small>{/if}
                         <span class={[styles.pill, serviceClass(ping?.services?.chatgpt)]} title={serviceTitle(ping?.services?.chatgpt)}>ChatGPT: {serviceLabel(ping?.services?.chatgpt)}</span>
+                        {#if confirmedText(ping?.services?.chatgpt)}<small class={styles.nodeMeta}>ChatGPT: {confirmedText(ping?.services?.chatgpt)}</small>{/if}
                       </div>
                     {/if}
+                    {#if node.supported}<small class={styles.nodeMeta} title={formatUpdated(ping?.checked_at)}>{ping?.checked_at ? "Проверено " + age(ping.checked_at) : "Ещё не проверен"}</small>{/if}
                     {#if !node.supported && node.error}
                       <span class={styles.nodeErr}>{node.error}</span>
                     {/if}

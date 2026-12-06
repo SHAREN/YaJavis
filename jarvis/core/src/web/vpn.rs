@@ -664,6 +664,66 @@ async fn probe_node_ai(provider: Option<crate::plugins::Runtime>, node: &crate::
     result
 }
 
+pub async fn cached_ai_checks(State(app): State<App>) -> Response {
+    let results = app.store.with(|s| app.vpn_ai_cache.view(s));
+    super::reply(StatusCode::OK, json!({"results":results}))
+}
+
+fn save_ai_results(app: &App, sub_id: &str, results: &Map<String,Value>) {
+    let now = crate::chatgpt_accounts::now();
+    if now < 1_577_836_800 { return; } // Do not persist results before clock sync.
+    if app.store.with(|s| app.vpn_ai_cache.record(s,sub_id,results,now as u64)).is_err() {
+        log::warn!("VPN AI: не удалось сохранить компактный кеш проверок");
+    }
+}
+
+async fn probe_batch(app: &App, targets: Vec<crate::settings::VpnSubNode>, check_services: bool) -> Map<String,Value> {
+    let provider = crate::vpn::vpn_provider(&app.plugins).ok();
+    let auth = check_services.then(|| app.store.with(AiProbeAuth::from_settings));
+    let sem = Arc::new(Semaphore::new(if check_services { 2 } else { 4 }));
+    let mut set = tokio::task::JoinSet::new();
+    for node in targets {
+        let permit = sem.clone();
+        let prov = provider.clone();
+        let auth = auth.clone();
+        set.spawn(async move {
+            let _guard = permit.acquire_owned().await.ok();
+            let (id, mut result) = probe_sub_node(prov.clone(),node.clone()).await;
+            if let Some(auth) = auth {
+                result["services"] = probe_node_ai(prov,&node,&auth).await;
+            }
+            (id,result)
+        });
+    }
+    let mut results = Map::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((id,res)) = joined { results.insert(id,res); }
+    }
+    results
+}
+
+// Due-time scan runs without a browser. One bounded batch at a time; no
+// competing manual scans, and do not start a batch during a voice conversation.
+pub fn automatic_ai_checks(app: App) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            let now = crate::chatgpt_accounts::now();
+            if now >= 1_577_836_800 && !app.engine.actively_talking()
+                && crate::vpn::vpn_provider(&app.plugins).is_ok() {
+                if let Ok(_guard) = app.vpn_ai_scan.try_lock() {
+                    let due = app.store.with(|s| app.vpn_ai_cache.due(s,now as u64));
+                    if let Some((id,nodes)) = due {
+                        let results = probe_batch(&app,nodes,true).await;
+                        save_ai_results(&app,&id,&results);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+    })
+}
+
 pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let input = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
     let check_services = input["check_services"].as_bool().unwrap_or(false);
@@ -691,31 +751,17 @@ pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, b
             n
         })
         .collect();
-    let provider = crate::vpn::vpn_provider(&app.plugins).ok();
-    // Keep service scans bounded on small stations. The UI sends two nodes at a time.
+    // Keep scans bounded and serialize manual and automatic requests.
     if check_services && targets.len() > 2 {
         return bad("Проверяйте AI-сервисы не более чем на двух узлах за запрос");
     }
-    let auth = check_services.then(|| app.store.with(AiProbeAuth::from_settings));
-    let sem = Arc::new(Semaphore::new(if check_services { 2 } else { 4 }));
-    let mut set = tokio::task::JoinSet::new();
-    for node in targets {
-        let permit = sem.clone();
-        let prov = provider.clone();
-        let auth = auth.clone();
-        set.spawn(async move {
-            let _guard = permit.acquire_owned().await.ok();
-            let (id, mut result) = probe_sub_node(prov.clone(),node.clone()).await;
-            if let Some(auth) = auth {
-                result["services"] = probe_node_ai(prov,&node,&auth).await;
-            }
-            (id,result)
-        });
-    }
-    let mut results = Map::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok((node_id, res)) = joined {
-            results.insert(node_id, res);
+    let _guard = app.vpn_ai_scan.lock().await;
+    let mut results = probe_batch(&app,targets,check_services).await;
+    if check_services {
+        save_ai_results(&app,&id,&results);
+        let cached = app.store.with(|s| app.vpn_ai_cache.view(s));
+        for (node_id,result) in results.iter_mut() {
+            if let Some(entry) = cached[&id].get(node_id) { *result = entry.clone(); }
         }
     }
     super::reply(StatusCode::OK, json!({"ok": true, "results": Value::Object(results)}))
