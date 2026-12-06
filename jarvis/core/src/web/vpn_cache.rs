@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::Mutex};
 
-pub const PERIOD: u64 = 3600;
+pub const PERIOD: u64 = 4 * 3600;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 type Entries = BTreeMap<String, BTreeMap<String, Entry>>;
 
@@ -44,23 +44,18 @@ impl Service {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
     checked_at: u64,
-    ok: bool,
-    ms: u64,
-    mode: String,
     gemini: Service,
     chatgpt: Service,
 }
 impl Entry {
     fn merge(previous: Option<&Self>, v: &Value, now: u64) -> Self {
-        Self { checked_at: now, ok: v["ok"].as_bool().unwrap_or(false),
-            ms: v["ms"].as_u64().unwrap_or(0).min(60_000),
-            mode: if v["mode"] == "vless" { "vless" } else { "tcp" }.into(),
+        Self { checked_at: now,
             gemini: Service::merge(previous.map(|p| &p.gemini), &v["services"]["gemini"], now),
             chatgpt: Service::merge(previous.map(|p| &p.chatgpt), &v["services"]["chatgpt"], now),
         }
     }
     fn view(&self) -> Value {
-        json!({"checked_at":self.checked_at,"ok":self.ok,"ms":self.ms,"mode":self.mode,
+        json!({"checked_at":self.checked_at,
             "services":{"gemini":self.gemini.view(),"chatgpt":self.chatgpt.view()}})
     }
 }
@@ -166,16 +161,21 @@ mod tests {
         let v = cache.view(&s);
         assert_eq!(v["s1"]["n1"]["services"]["gemini"]["status"],"region_blocked");
         assert!(!fs::read_to_string(&cache.path).unwrap().contains("SECRET"));
-        assert_eq!(cache.due(&s,13599).unwrap().1[0].id,"n2");
-        assert_eq!(cache.due(&s,13600).unwrap().1.len(),2);
+        assert_eq!(cache.due(&s,24399).unwrap().1[0].id,"n2");
+        assert_eq!(cache.due(&s,24400).unwrap().1.len(),2);
         // A restart / backwards clock must not permanently suppress updates.
         assert_eq!(cache.due(&s,9999).unwrap().1.len(),2);
         let all = json!({"n2":{"ok":true,"services":{"gemini":{"status":"available"},"chatgpt":{"status":"region_blocked"}}}});
         cache.record(&s,"s1",all.as_object().unwrap(),10001).unwrap();
-        assert!(cache.due(&s,13599).is_none());
-        assert_eq!(cache.due(&s,13600).unwrap().1[0].id,"n1");
+        assert!(cache.due(&s,24399).is_none());
+        assert_eq!(cache.due(&s,24400).unwrap().1[0].id,"n1");
+        // Fast ping has no service fields and cannot invalidate or refresh region history.
+        let ping = json!({"n1":{"ok":false,"mode":"tcp","ms":3000}});
+        cache.record(&s,"s1",ping.as_object().unwrap(),20000).unwrap();
+        assert_eq!(cache.view(&s)["s1"]["n1"]["checked_at"],10000);
+        assert_eq!(cache.view(&s)["s1"]["n1"]["services"]["gemini"]["status"],"region_blocked");
         let r = json!({"n1":{"ok":false,"services":{"gemini":{"status":"network_error"},"chatgpt":{"status":"auth_error"}}}});
-        cache.record(&s,"s1",r.as_object().unwrap(),13600).unwrap();
+        cache.record(&s,"s1",r.as_object().unwrap(),24400).unwrap();
         let v = Cache::new(&dir).view(&s);
         assert_eq!(v["s1"]["n1"]["services"]["gemini"]["status"],"network_error");
         assert_eq!(v["s1"]["n1"]["services"]["gemini"]["confirmed"]["checked_at"],10000);
