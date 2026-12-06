@@ -162,11 +162,12 @@ impl ChatGptSession {
     pub fn open(rt: &tokio::runtime::Handle, o: Open) -> Arc<ChatGptSession> {
         let (tx, rx) = sync_channel(400);
         let (stx, srx) = sync_channel(1);
+        let trace = DIAG_TRACE.fetch_add(1, Ordering::Relaxed);
         let s = Arc::new(ChatGptSession {
             id: new_id(),
-            trace: DIAG_TRACE.fetch_add(1, Ordering::Relaxed),
+            trace,
             diag: Mutex::default(),
-            dialog: Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL),
+            dialog: Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL).with_diagnostic_trace(trace),
             journal: o.journal,
             memory: o.memory,
             rt: rt.clone(),
@@ -415,7 +416,7 @@ pub fn module_voice_event(p: Value) {
         return;
     }
     let text = value.as_str().unwrap_or("");
-    if matches!(kind,"speech_started"|"speech_stopped"|"response_started"|"response_finished"|"output_started"|"closed") {
+    if matches!(kind,"speech_started"|"speech_stopped"|"response_started"|"response_finished"|"output_started"|"output_stopped"|"output_cleared"|"closed"|"working"|"bot"|"heard"|"error") {
         log::info!("voice_latency trace={} mode=classic stage=core_event elapsed_ms={} kind={kind}",s.trace,s.created.elapsed().as_millis());
     }
     if kind=="user" {

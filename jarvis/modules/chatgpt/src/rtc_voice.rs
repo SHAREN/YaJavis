@@ -109,6 +109,24 @@ impl Drop for StandbyPeer{
 }
 async fn emit(services:&Callback,id:&str,kind:&str,value:Value){let _=services("voice.event".into(),json!({"id":id,"kind":kind,"value":value})).await;}
 async fn emit_user_final(services:&Callback,id:&str,text:&str){let _=services("voice.event".into(),json!({"id":id,"kind":"user","value":text,"final":true})).await;}
+// Only protocol-shaped event names are logged, never JSON values or IDs.
+fn diagnostic_event_name(kind: &str) -> &str {
+    const PREFIXES: &[&str] = &["session.", "response.", "input_audio_buffer.", "output_audio_buffer.", "input_transcript.", "output_transcript.", "conversation.", "delegation.", "rate_limits.", "input_audio.", "output_audio."];
+    if kind == "error" || (kind.len() <= 80 && PREFIXES.iter().any(|p|kind.starts_with(p)) && kind.bytes().all(|b|b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')) {
+        kind
+    } else { "unknown" }
+}
+
+#[test]
+fn diagnostic_event_name_is_bounded_and_excludes_payloads() {
+    assert_eq!(diagnostic_event_name("session.input_transcript.added"), "session.input_transcript.added");
+    assert_eq!(diagnostic_event_name("response.done"), "response.done");
+    for name in ["", "secret", "session.bearer ABC", "session.текст", "session.x\nkey=secret"] {
+        assert_eq!(diagnostic_event_name(name), "unknown");
+    }
+    assert_eq!(diagnostic_event_name(&format!("session.{}", "x".repeat(100))), "unknown");
+}
+
 fn selected_voice(value: &Value) -> Result<&str, String> {
     let voice = value.as_str().filter(|voice| !voice.is_empty()).unwrap_or("cove");
     CHATGPT_VOICES
@@ -940,6 +958,10 @@ impl RtcVoice {
             let mut dc_opened=false;
             let mut logged_ready=false;
             let mut user_deltas=false;
+            let mut event_seq=0u64;
+            let mut event_window=Instant::now();
+            let mut event_logged=0u32;
+            let mut event_suppressed=0u32;
             let dc_deadline=tokio::time::sleep(Duration::from_secs(10));
             tokio::pin!(dc_deadline);
             loop{tokio::select!{
@@ -960,6 +982,15 @@ impl RtcVoice {
                             let _=dc_tx.send_replace(1);
                         }
                         if message.data.len()>4*1024*1024{break;}let Ok(event)=serde_json::from_slice::<Value>(&message.data)else{continue;};let _=ready_tx.send_replace(true);let kind=event["type"].as_str().unwrap_or("");let text=event["item"]["text"].as_str().or_else(||event["delta"].as_str()).unwrap_or("");
+                        event_seq+=1;
+                        if event_window.elapsed()>=Duration::from_secs(1) {
+                            if event_suppressed>0 { eprintln!("voice_latency trace={trace} mode=classic stage=rtc_event_budget elapsed_ms={} suppressed={event_suppressed}",t0.elapsed().as_millis()); }
+                            event_window=Instant::now(); event_logged=0; event_suppressed=0;
+                        }
+                        if event_logged<120 {
+                            event_logged+=1;
+                            eprintln!("voice_latency trace={trace} mode=classic stage=rtc_event elapsed_ms={} event_seq={event_seq} type={}",t0.elapsed().as_millis(),diagnostic_event_name(kind));
+                        } else { event_suppressed+=1; }
                         // Observe provider boundaries without changing the existing event handling.
                         let boundary=match kind {
                             "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>"speech_started",
@@ -1018,7 +1049,9 @@ impl RtcVoice {
                         }
                     },Some(DataChannelEvent::OnClose)|None=>break,_=>{},
                 }
-            }}event_meter.finish_background();let _=dc_tx.send_replace(2);let _=ready_tx.send_replace(true);emit(&services,&event_id,"closed",Value::Null).await;
+            }}
+            eprintln!("voice_latency trace={trace} mode=classic stage=rtc_event_summary elapsed_ms={} event_seq={event_seq} suppressed={event_suppressed}",t0.elapsed().as_millis());
+            event_meter.finish_background();let _=dc_tx.send_replace(2);let _=ready_tx.send_replace(true);emit(&services,&event_id,"closed",Value::Null).await;
         });
         conn.guard.0.take();Ok(Arc::new(Self{id,requested_model,meter,pc,dc,dc_state,session_ready,pending,overflow_samples:AtomicUsize::default(),stop:conn.stop,tasks:Mutex::new(vec![feeder,reader])}))
     }

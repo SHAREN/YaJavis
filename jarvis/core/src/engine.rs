@@ -533,11 +533,19 @@ struct DialogEvents<'a> {
     started: bool,
     speaking: bool,
     ended: bool,
+    trace: usize,
+    diag_started: Instant,
 }
 
 impl<'a> DialogEvents<'a> {
     fn new(host: &'a Host, profile: &'a Profile) -> Self {
-        Self { host, profile, started: false, speaking: false, ended: false }
+        Self { host, profile, started: false, speaking: false, ended: false, trace: 0, diag_started: Instant::now() }
+    }
+
+    fn diagnostic_transition(&self, kind: &str, reason: &str) {
+        if self.trace != 0 {
+            log::info!("voice_latency trace={} mode=classic stage=dialog_transition elapsed_ms={} kind={kind} reason={reason}", self.trace, self.diag_started.elapsed().as_millis());
+        }
     }
 
     fn listening(&mut self, source: &str, prob: Option<f32>) {
@@ -545,6 +553,8 @@ impl<'a> DialogEvents<'a> {
             return;
         }
         self.started = true;
+        let reason = match source { "ready" => "ready", "after_reply" => "after_reply", "interrupt" => "interrupt", "resume" => "resume", _ => "other" };
+        self.diagnostic_transition("listening", reason);
         let mut extra = serde_json::Map::new();
         extra.insert("source".into(), serde_json::json!(source));
         if let Some(p) = prob {
@@ -557,6 +567,7 @@ impl<'a> DialogEvents<'a> {
         if self.ended {
             return;
         }
+        self.diagnostic_transition("thinking", "tool_work");
         let extra = match text.map(str::trim).filter(|t| !t.is_empty()) {
             Some(t) => serde_json::json!({"text": t}),
             None => serde_json::json!({}),
@@ -570,6 +581,7 @@ impl<'a> DialogEvents<'a> {
         }
         self.started = true;
         self.speaking = true;
+        self.diagnostic_transition("speaking_start", "voice_output");
         emit_dialog_event_for(self.host, "dialog.speaking_start", self.profile, serde_json::json!({}));
     }
 
@@ -578,6 +590,7 @@ impl<'a> DialogEvents<'a> {
             return;
         }
         self.speaking = false;
+        self.diagnostic_transition("speaking_end", if interrupted { "interrupt" } else { "quiet_tail" });
         emit_dialog_event_for(
             self.host,
             "dialog.speaking_end",
@@ -594,6 +607,8 @@ impl<'a> DialogEvents<'a> {
             self.speaking_end(reason != "idle" && reason != "command");
         }
         self.ended = true;
+        let reason_diag = match reason { "idle" => "idle", "command" => "command", "stop" => "stop", "error" => "error", "false_wake" => "false_wake", "alice" => "alice", _ => "other" };
+        self.diagnostic_transition("ended", reason_diag);
         if self.started {
             emit_dialog_event_for(
                 self.host,
@@ -1119,6 +1134,7 @@ impl Engine {
                 let mut diag_frames=0u64;
                 let mut diag_heard=0u64;
                 let mut diag_muted=0u64;
+                let mut diag_last_heard: Option<Instant> = None;
                 for raw in rx {
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement)=e.listener.take_reload(&e.data,&e.store,training_enabled){det=replacement;}
@@ -1157,8 +1173,21 @@ impl Engine {
                         if diag_epoch!=Some(epoch) {
                             diag_epoch=Some(epoch);
                             diag_start=now; diag_at=now; diag_frames=0; diag_heard=0; diag_muted=0;
+                            diag_last_heard=None;
                             diag_raw=crate::chatgpt::DiagLevels::default();
                             log::info!("voice_latency trace={trace} mode=classic stage=mic_capture_start elapsed_ms=0 turn={epoch} boost_db={boost_db}");
+                        }
+                        // Diagnostic activity edges only: 350 ms quiet tail, not provider VAD.
+                        if heard {
+                            if diag_last_heard.is_none() {
+                                log::info!("voice_latency trace={trace} mode=classic stage=local_vad_edge elapsed_ms={} turn={epoch} kind=local_speech_started",now.duration_since(diag_start).as_millis());
+                            }
+                            diag_last_heard=Some(now);
+                        } else if let Some(last)=diag_last_heard {
+                            if now.duration_since(last)>=Duration::from_millis(350) {
+                                log::info!("voice_latency trace={trace} mode=classic stage=local_vad_edge elapsed_ms={} turn={epoch} kind=local_speech_stopped quiet_ms={}",now.duration_since(diag_start).as_millis(),now.duration_since(last).as_millis());
+                                diag_last_heard=None;
+                            }
                         }
                         diag_raw.observe(&raw);
                         diag_frames+=1;
@@ -2168,6 +2197,9 @@ impl Engine {
         let out = out.unwrap();
         let mut tick = Instant::now();
         let trace=x.diagnostic_trace();
+        events.trace=trace;
+        events.diag_started=wake_at;
+        events.diagnostic_transition("listening", "ready");
         struct DiagnosticEnd { trace: usize, wake: Instant }
         impl Drop for DiagnosticEnd {
             fn drop(&mut self) {
@@ -2294,6 +2326,7 @@ impl Engine {
             }
             if diag_play_at.elapsed()>=Duration::from_secs(1) {
                 let elapsed=wake_at.elapsed().as_millis();
+                x.dialog().diagnostic_wait(idle, speaking, ready_at.elapsed(), last_voice.map(|t| t.elapsed()));
                 diag_play.report(trace,elapsed,"play_pcm_level");
                 log::info!("voice_latency trace={trace} mode=classic stage=player_counters elapsed_ms={elapsed} received_samples={diag_received} muted_samples={diag_muted} written_samples={diag_written} dropped_samples={diag_failed}");
                 diag_play=crate::chatgpt::DiagLevels::default();
@@ -2408,6 +2441,7 @@ impl Engine {
                 ready_at.elapsed(),
                 last_voice.map(|t| t.elapsed()),
             ) {
+                log::info!("voice_latency trace={trace} mode=classic stage=dialog_end reason=silent_timeout elapsed_ms={} ready_age_ms={} voice_age_ms={:?} answered={answered}",wake_at.elapsed().as_millis(),ready_at.elapsed().as_millis(),last_voice.map(|t|t.elapsed().as_millis()));
                 log::info!("разговор: нет ответа модели — закрываю сессию");
                 events.ended("error");
                 self.player.stop(true);
@@ -2442,6 +2476,7 @@ impl Engine {
                 if id != pre_checked || text != pre_checked_text {
                     pre_checked = id;
                     pre_checked_text.clone_from(&text);
+                    log::info!("voice_latency trace={trace} mode=classic stage=command_candidate elapsed_ms={} journal_turn={id} user_chars={} stop_match={is_stop} final_fragment={} pending_command={}",wake_at.elapsed().as_millis(),text.chars().count(),x.dialog().user_finalized(),schedule==fastcmd::AliceSchedule::Pending);
                     let local_timers = self.store.with(|st| st.native_timers || st.standalone_no_alice);
                     let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some()
                         && self.store.with(|st| !st.use_home("alice") || st.standalone_no_alice);
@@ -2466,6 +2501,7 @@ impl Engine {
                 if command_settled_ex(schedule, is_stop, x.dialog().user_finalized(), since, quiet_for) {
                     checked = id;
                     checked_text.clone_from(&text);
+                    log::info!("voice_latency trace={trace} mode=classic stage=command_settled elapsed_ms={} journal_turn={id} stop_match={is_stop} final_fragment={} transcript_age_ms={} quiet_ms={}",wake_at.elapsed().as_millis(),x.dialog().user_finalized(),since.as_millis(),quiet_for.as_millis().min(u64::MAX as u128));
                     if let Some(question) = question {
                         pre_muted = false;
                         x.dialog().annotate("уточнение", question);
@@ -2578,6 +2614,7 @@ impl Engine {
                 }
             }
             if !speaking && x.dialog().idle(idle) {
+                log::info!("voice_latency trace={trace} mode=classic stage=dialog_end reason=idle_timeout elapsed_ms={} idle_limit_ms={}",wake_at.elapsed().as_millis(),(idle*1000.0) as u64);
                 log::info!("разговор: тишина {idle:.0} с — окончен");
                 events.ended("idle");
                 self.player.finish(Duration::from_secs(3));

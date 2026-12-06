@@ -1,5 +1,5 @@
 #!/bin/sh
-# YaJarvis standard voice diagnostics v5: metadata only, bounded flash writes, no audio/text capture.
+# YaJarvis standard voice diagnostics v6: metadata only, bounded flash writes, no audio/text capture.
 set -u
 export LC_ALL=C
 umask 077
@@ -22,18 +22,21 @@ filter() {
     if(k ~ /^(trace|turn|onset|elapsed_ms|core_queue_ms|interval_ms|received_ms|sent_capture_ms|trimmed_ms|overflow_ms|queue_ms|max_queue_ms|rtp_mic_queue_ms|rtp_mic_max_ms|rtp_mic_trimmed_ms|arrival_elapsed_ms|decode_elapsed_ms|arrival_since_vad_ms|jitter_decode_ms|target_buffer_ms|since_vad_ms|core_to_player_ms|local_activity_age_ms|core_trimmed_ms|core_max_queue_ms|tcp_candidates|udp_candidates|socks_attempts|socks_successes|socks_failures|socks_timeouts|total_ms|init_ready_ms|ready_paused_ms|paused_playing_ms|packets|samples|padding)$/)
       return v ~ /^([0-9]+|Some\([0-9]+\)|None)$/;
     if(k ~ /^(rms|peak|quiet_samples|above_75|above_220|clipped|frames|heard_frames|background|received_samples|blocked_samples|enqueued_samples|dropped_samples|bot_fragments|bot_chars|drained_samples|muted_samples|written_samples|rate|granule|capture_samples|padding_samples|pending_tools|encoded_bytes|encoded_packets|muted_frames|user_chars)$/) return v ~ /^[0-9]+$/;
+    if(k ~ /^(journal_turn|previous_turn|previous_chars|event_seq|suppressed|quiet_ms|idle_limit_ms|effective_idle_ms|activity_age_ms|input_age_ms|transcript_age_ms|transcript_gap_ms|bot_age_ms|voice_age_ms|ready_age_ms)$/)
+      return v ~ /^([0-9]+|Some\([0-9]+\)|None)$/;
+    if(k ~ /^(turn_complete|ui_waiting|speaking|muted|close_requested|stop_requested|close_after_reply|answered|stop_match|pending_command)$/) return v ~ /^(true|false)$/;
     if(k=="boost_db") return v ~ /^-?[0-9]+$/;
-    if(k=="kind") return v ~ /^(speech_started|speech_stopped|response_started|response_finished|output_started|output_stopped|output_cleared|input_transcript_complete|native_result_failed|closed)$/;
-    if(k=="reason") return v ~ /^(provider_speech_started|provider_output_started|barge_in|close_requested|capture_lost|session_stopped|command_pre_mute|local_command|say_failed|quiet_tail|playback_drop|wake_interrupt)$/;
+    if(k=="kind") return v ~ /^(speech_started|speech_stopped|response_started|response_finished|output_started|output_stopped|output_cleared|input_transcript_complete|native_result_failed|closed|working|bot|heard|error|local_speech_started|local_speech_stopped|listening|thinking|speaking_start|speaking_end|ended)$/;
+    if(k=="reason") return v ~ /^(provider_speech_started|provider_output_started|barge_in|close_requested|capture_lost|session_stopped|command_pre_mute|local_command|say_failed|quiet_tail|playback_drop|wake_interrupt|no_turn|provider_complete|bot_age_threshold|append_existing|silent_timeout|idle_timeout|ready|after_reply|interrupt|resume|other|tool_work|voice_output|idle|command|stop|error|false_wake|alice)$/;
     if(k=="native_phase") return v ~ /^(listening|user_speech|thinking|speaking|tool|tool_result|recovery)$/;
     if(k ~ /^(active|started|idle_timer|hold|final_fragment)$/) return v ~ /^(true|false)$/;
     if(k=="mode") return v ~ /^(native|classic)$/;
     if(k=="proxy" || k=="tcp_only" || k=="early") return v ~ /^(true|false)$/;
     if(k=="state") return v ~ /^(ok|Connecting|Connected|Checking|Failed|Disconnected|Closed|New|Completed)$/;
     if(k=="outcome") return v ~ /^(ok|error|failed|timeout)$/;
-    if(k=="stage") return v ~ /^(ready|mic_clock|core_summary|provider_input_transcript|input_transcript|first_voiced_rtp|core_pcm|playback_dispatch|provider_vad_stop|vad_stop|provider_response_start|provider_output_start|response_start|output_start|signaling|peer|ice|ice_dtls|wake|capture|response_finished|play_begin|play_end|play_interrupt|play_packet|local_vad|native_state|event_type|mic_compaction|mic_capture_start|mic_raw_level|mic_core_level|mic_sent_level|mic_rtp_level|mic_local_vad|core_event|rtc_boundary|barge_hold|barge_resume|output_counters|output_summary|player_counters|output_pcm_level|play_pcm_level|opus_packet_summary|session_end)$/;
+    if(k=="stage") return v ~ /^(ready|mic_clock|core_summary|provider_input_transcript|input_transcript|first_voiced_rtp|core_pcm|playback_dispatch|provider_vad_stop|vad_stop|provider_response_start|provider_output_start|response_start|output_start|signaling|peer|ice|ice_dtls|wake|capture|response_finished|play_begin|play_end|play_interrupt|play_packet|local_vad|native_state|event_type|mic_compaction|mic_capture_start|mic_raw_level|mic_core_level|mic_sent_level|mic_rtp_level|mic_local_vad|core_event|rtc_boundary|barge_hold|barge_resume|output_counters|output_summary|player_counters|output_pcm_level|play_pcm_level|opus_packet_summary|session_end|rtc_event|rtc_event_budget|rtc_event_summary|local_vad_edge|turn_fragment|turn_complete|dialog_wait|dialog_end|command_candidate|command_settled|dialog_transition)$/;
     if(k=="label") return v ~ /^(wake|volume|tts)$/;
-    if(k=="type") return v ~ /^(session|response|delegation|input_audio_buffer|output_audio_buffer|input_transcript|output_transcript|conversation)\.[a-z_.]+$/ && length(v)<=80;
+    if(k=="type") return v ~ /^(unknown|error)$/ || (v ~ /^(session|response|delegation|input_audio_buffer|output_audio_buffer|input_transcript|output_transcript|conversation|rate_limits|input_audio|output_audio)\.[a-z0-9_.]+$/ && length(v)<=80);
     return 0
   }
   {

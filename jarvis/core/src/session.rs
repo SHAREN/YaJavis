@@ -69,6 +69,8 @@ struct DState {
 pub struct Dialog {
     journal: Arc<Journal>,
     route: String,
+    diagnostic_trace: usize,
+    diagnostic_started: Instant,
     st: Mutex<DState>,
     close_requested: AtomicBool,
     close_after_reply: AtomicBool,
@@ -92,12 +94,30 @@ impl Dialog {
         Dialog {
             journal,
             route: route.into(),
+            diagnostic_trace: 0,
+            diagnostic_started: Instant::now(),
             st: Mutex::new(DState { model: model.into(), last_activity: Some(Instant::now()), ..Default::default() }),
             close_requested: AtomicBool::new(false),
             close_after_reply: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             stop_all_requested: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_diagnostic_trace(mut self, trace: usize) -> Self {
+        self.diagnostic_trace = trace;
+        self
+    }
+
+    // Metadata only. Do not infer provider generation from the journal's waiting state.
+    pub fn diagnostic_wait(&self, idle_s: f64, speaking: bool, since_ready: Duration, since_voice: Option<Duration>) {
+        if self.diagnostic_trace == 0 { return; }
+        let st = self.st.lock().unwrap();
+        let age = |t: Option<Instant>| t.map(|x| x.elapsed().as_millis());
+        let effective_idle = effective_idle_seconds(idle_s, &st.turn_bot);
+        let ui_waiting = st.turn != 0 && !st.turn_user.is_empty() && st.turn_bot.is_empty();
+        log::info!("voice_latency trace={} mode=classic stage=dialog_wait elapsed_ms={} journal_turn={} user_chars={} bot_chars={} final_fragment={} turn_complete={} ui_waiting={} speaking={} muted={} pending_tools={} idle_limit_ms={} effective_idle_ms={} activity_age_ms={:?} input_age_ms={:?} transcript_age_ms={:?} voice_age_ms={:?} ready_age_ms={} close_requested={} stop_requested={} close_after_reply={}",
+            self.diagnostic_trace, self.diagnostic_started.elapsed().as_millis(), st.turn, st.turn_user.chars().count(), st.turn_bot.chars().count(), st.user_finalized, st.turn_complete, ui_waiting, speaking, st.muted, st.delegations, (idle_s*1000.0) as u64, (effective_idle*1000.0) as u64, age(st.last_activity), age(st.last_input), age(st.user_end), since_voice.map(|x| x.as_millis()), since_ready.as_millis(), self.close_requested(), self.stop_requested(), self.close_after_reply_requested());
     }
 
     pub fn request_close(&self) {
@@ -185,11 +205,23 @@ impl Dialog {
     }
 
     fn begin_user_fragment(&self, st: &mut DState, now: Instant) {
+        let previous = st.turn;
+        let gap = st.user_end.map(|t| now.saturating_duration_since(t).as_millis());
+        let bot_age = st.turn_bot_t0.map(|t| now.saturating_duration_since(t).as_millis());
+        let reason = if st.turn == 0 { "no_turn" }
+            else if st.turn_complete { "provider_complete" }
+            else if st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) { "bot_age_threshold" }
+            else { "append_existing" };
+        let previous_chars = st.turn_user.chars().count();
         st.last_activity = Some(now);
         st.user_end = Some(now);
-        // новая реплика: Джарвис уже успел поговорить (>1.5 с) — значит, это не запоздавший хвост расшифровки
-        if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
+        // Keep existing turn-boundary semantics; only record the actual decision.
+        if reason != "append_existing" {
             self.next_turn(st);
+        }
+        if self.diagnostic_trace != 0 {
+            log::info!("voice_latency trace={} mode=classic stage=turn_fragment elapsed_ms={} journal_turn={} previous_turn={previous} reason={reason} previous_chars={previous_chars} transcript_gap_ms={gap:?} bot_age_ms={bot_age:?}",
+                self.diagnostic_trace, self.diagnostic_started.elapsed().as_millis(), st.turn);
         }
         if st.turn_user.is_empty() {
             st.user_turns += 1;
@@ -252,7 +284,11 @@ impl Dialog {
 
     pub fn provider_turn_complete(&self) {
         // Keep the text visible to the command handler until the next input arrives.
-        self.st.lock().unwrap().turn_complete = true;
+        let mut st = self.st.lock().unwrap();
+        st.turn_complete = true;
+        if self.diagnostic_trace != 0 {
+            log::info!("voice_latency trace={} mode=classic stage=turn_complete elapsed_ms={} journal_turn={}",self.diagnostic_trace,self.diagnostic_started.elapsed().as_millis(),st.turn);
+        }
     }
 
     /// Очередной кусочек текста ответа модели.
@@ -362,15 +398,9 @@ impl Dialog {
         self.idle_at(idle_s, Instant::now())
     }
 
-    fn idle_at(&self, mut idle_s: f64, now: Instant) -> bool {
+    fn idle_at(&self, idle_s: f64, now: Instant) -> bool {
         let st = self.st.lock().unwrap();
-        let bot = st.turn_bot.trim();
-        if !bot.is_empty() && !bot.contains('?') {
-            let last = last_sentence(bot).to_lowercase();
-            if PROMISES.iter().any(|p| last.contains(p)) {
-                idle_s = idle_s.max(25.0);
-            }
-        }
+        let idle_s = effective_idle_seconds(idle_s, &st.turn_bot);
         st.delegations == 0
             && st.last_activity.max(st.last_input).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
     }
@@ -393,6 +423,17 @@ impl Dialog {
     pub fn touch(&self) {
         self.st.lock().unwrap().last_activity = Some(Instant::now());
     }
+}
+
+fn effective_idle_seconds(mut idle_s: f64, text: &str) -> f64 {
+    let bot = text.trim();
+    if !bot.is_empty() && !bot.contains('?') {
+        let last = last_sentence(bot).to_lowercase();
+        if PROMISES.iter().any(|p| last.contains(p)) {
+            idle_s = idle_s.max(25.0);
+        }
+    }
+    idle_s
 }
 
 /// Очередь звука, пока соединение открывается: не больше 20 с, без потерь начала фразы.
