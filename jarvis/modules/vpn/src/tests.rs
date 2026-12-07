@@ -347,6 +347,49 @@ fn test_tls() -> tokio_rustls::TlsAcceptor {
 }
 
 #[tokio::test]
+async fn vpn_receives_brotli_compressed_tls_certificate_without_client_encoder() {
+    use rustls::compress::{CertCompressor, CompressionFailed, CompressionLevel, BROTLI_COMPRESSOR};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Debug)]
+    struct CountingCompressor;
+    impl CertCompressor for CountingCompressor {
+        fn compress(&self, input: Vec<u8>, level: CompressionLevel) -> Result<Vec<u8>, CompressionFailed> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            BROTLI_COMPRESSOR.compress(input, level)
+        }
+        fn algorithm(&self) -> rustls::CertificateCompressionAlgorithm { BROTLI_COMPRESSOR.algorithm() }
+    }
+    static COMPRESSOR: CountingCompressor = CountingCompressor;
+    assert!(reality_tls::compress::default_cert_compressors().is_empty());
+    assert_eq!(reality_tls::compress::default_cert_decompressors().len(), 1);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let certificate = rcgen::generate_simple_self_signed(vec!["vpn.example.org".into()]).unwrap();
+        let cert = certificate.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key.into()).unwrap();
+        server.cert_compressors = vec![&COMPRESSOR];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            mock_vless(acceptor.accept(socket).await.unwrap()).await;
+        });
+        let config = Config::parse(&format!("vless://{UUID}@127.0.0.1:{port}?security=tls&sni=vpn.example.org")).unwrap();
+        let tls = transport::tls_config_with_extra_root(&config, cert).unwrap();
+        let target = protocol::Target { address: protocol::Address::Domain(b"no-local-dns.invalid.xx".to_vec()), port:443 };
+        let mut io = transport::dial(&config,tls,&target).await.unwrap();
+        io.write_all(b"ping").await.unwrap(); io.flush().await.unwrap();
+        let mut result = [0;4]; io.read_exact(&mut result).await.unwrap(); assert_eq!(&result,b"pong");
+        assert_eq!(CALLS.load(Ordering::SeqCst),1);
+        drop(io); task.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn tls_requires_trusted_certificate_unless_explicitly_insecure() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let acceptor = test_tls();
