@@ -1,0 +1,27 @@
+# Explicit opt-in; never queue drafts or external fork branches.
+merge_queue:
+  max_parallel_checks: 1
+queue_rules:
+  - name: verified
+    batch_size: 1
+    checks_timeout: 90 minutes
+    merge_method: merge
+    queue_conditions:
+      - base = main
+      - -draft
+      - -from-fork
+      - label = merge-approved
+      - check-success = @github-actions/test
+    merge_conditions:
+      - check-success = @github-actions/test
+pull_request_rules:
+  - name: queue explicitly approved and tested changes
+    conditions:
+      - base = main
+      - -draft
+      - -from-fork
+      - label = merge-approved
+      - check-success = @github-actions/test
+    actions:
+      queue:
+        name: verified
