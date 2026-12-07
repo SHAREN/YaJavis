@@ -7,6 +7,7 @@ mod alice_music;
 mod phrasespot;
 mod launchpatch;
 mod audio;
+mod native_audio_focus;
 mod bio;
 mod bluetooth;
 mod chatgpt;
@@ -519,6 +520,10 @@ async fn run(f: Flags, store: settings::Store) {
     {
         let e = Arc::downgrade(&engine);
         music::volume_loop(music, host.clone(), move || e.upgrade().is_some_and(|e| e.ducks_music()));
+    }
+    {
+        let e = Arc::downgrade(&engine);
+        native_audio_focus::start(f.data.clone(), move || e.upgrade().map(|e| e.native_focus_turn()));
     }
     memory.set_summarizer(Some(engine.summarizer()));
     engine.run(det);

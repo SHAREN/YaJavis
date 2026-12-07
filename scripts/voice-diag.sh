@@ -41,6 +41,11 @@ filter() {
     if ($1 ~ /^[0-9][0-9][0-9][0-9][\/-][0-9][0-9][\/-][0-9][0-9]$/ && $2 ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?$/) ts=$1 "T" $2;
     if(src=="jarvis") {
       msg=$0; if(ts!="") sub(/^[^ ]+ [^ ]+ /,"",msg);
+      if(msg ~ /^native_audio_focus event=(request_sent|granted|unconfirmed|denied_or_revoked|connection_lost|unavailable|worker_unavailable|release_sent)( |$)/) {
+        split(msg,focus_parts," "); line=stamp " src=jarvis event=native_audio_focus action=" substr(focus_parts[2],7);
+        if(focus_parts[2]=="event=release_sent" && focus_parts[3] ~ /^ok=(true|false)$/) line=line " " focus_parts[3];
+        print line; next
+      }
       if(msg ~ /^voice_latency trace=[0-9]+ /) event="voice_latency";
       else if(msg ~ /^chatgpt_voice_connect stage=/) event="connect";
       else if(msg ~ /^ChatGPT: звук RTP:/) {
