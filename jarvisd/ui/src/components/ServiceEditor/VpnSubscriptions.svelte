@@ -212,7 +212,10 @@
     try {
       await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/fingerprint`, { fingerprint });
       pingResults = { ...pingResults, [sub.id]: {} };
+      aiResults = { ...aiResults, [sub.id]: {} };
+      scanEpoch++;
       await refresh();
+      await refreshChecks();
     } catch (error) {
       toast(error.message, true);
     } finally {

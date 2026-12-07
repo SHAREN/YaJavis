@@ -630,10 +630,10 @@ pub async fn cached_ai_checks(State(app): State<App>) -> Response {
     super::reply(StatusCode::OK, json!({"results":results}))
 }
 
-fn save_ai_results(app: &App, sub_id: &str, results: &Map<String,Value>) {
+fn save_ai_results(app: &App, sub_id: &str, results: &Map<String,Value>, fingerprint: crate::settings::SubscriptionFingerprint) {
     let now = crate::chatgpt_accounts::now();
     if now < 1_577_836_800 { return; } // Do not persist results before clock sync.
-    if app.store.with(|s| app.vpn_ai_cache.record(s,sub_id,results,now as u64)).is_err() {
+    if app.store.with(|s| app.vpn_ai_cache.record(s,sub_id,results,now as u64,fingerprint)).is_err() {
         log::warn!("VPN AI: не удалось сохранить компактный кеш проверок");
     }
 }
@@ -686,9 +686,9 @@ pub fn automatic_ai_checks(app: App) -> tokio::task::JoinHandle<()> {
                 && crate::vpn::vpn_provider(&app.plugins).is_ok() {
                 if let Ok(_guard) = app.vpn_ai_scan.try_lock() {
                     let due = app.store.with(|s| app.vpn_ai_cache.due(s,now as u64));
-                    if let Some((id,nodes)) = due {
+                    if let Some((id,nodes,fingerprint)) = due {
                         let results = probe_ai_batch(&app,nodes).await;
-                        save_ai_results(&app,&id,&results);
+                        save_ai_results(&app,&id,&results,fingerprint);
                     }
                 }
             }
@@ -731,7 +731,7 @@ pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, b
     let results = if check_services {
         let _guard = app.vpn_ai_scan.lock().await;
         let mut results = probe_ai_batch(&app,targets).await;
-        save_ai_results(&app,&id,&results);
+        save_ai_results(&app,&id,&results,fingerprint);
         let cached = app.store.with(|s| app.vpn_ai_cache.view(s));
         for (node_id,result) in results.iter_mut() {
             if let Some(entry) = cached[&id].get(node_id) { *result = entry.clone(); }
