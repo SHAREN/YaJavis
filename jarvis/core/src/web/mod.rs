@@ -66,6 +66,9 @@ pub struct Web {
     wake_update:Arc<tokio::sync::Mutex<()>>,
     vpn_ai_cache: vpn_cache::Cache,
     vpn_ai_scan: tokio::sync::Mutex<()>,
+    vpn_ai_cancel: tokio::sync::watch::Sender<std::collections::VecDeque<String>>,
+    vpn_ai_auth_pause: vpn::AuthPause,
+    vpn_ai_background_cancel: tokio::sync::watch::Sender<u64>,
     vpn_ping_scan: tokio::sync::Mutex<()>,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
@@ -89,6 +92,9 @@ impl Web {
         Arc::new(Web {
             store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater,
             vpn_ai_cache, vpn_ai_scan: tokio::sync::Mutex::new(()),
+            vpn_ai_cancel: tokio::sync::watch::channel(Default::default()).0,
+            vpn_ai_auth_pause: Default::default(),
+            vpn_ai_background_cancel: tokio::sync::watch::channel(0).0,
             vpn_ping_scan: tokio::sync::Mutex::new(()),
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
@@ -237,6 +243,7 @@ pub fn router(app: App) -> Router {
         .route("/api/vpn/subscriptions/{id}/fingerprint", post(vpn::subscription_fingerprint))
         .route("/api/vpn/subscriptions/{id}/ping", post(vpn::ping_subscription))
         .route("/api/vpn/ai-checks", get(vpn::cached_ai_checks))
+        .route("/api/vpn/ai-checks/cancel", post(vpn::cancel_ai_checks))
         .route("/api/test/net", post(vpn::test_net))
         .route("/api/memory", get(memory::get).put(memory::put))
         .route("/api/memory/month", put(memory::month))

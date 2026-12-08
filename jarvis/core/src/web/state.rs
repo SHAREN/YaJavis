@@ -271,6 +271,8 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                     "login": chatgpt_login, "chat": super::memory::chat_state(&app), "memory": memory_state(&s,&app.plugins), "limited_until": crate::chatgpt::LIMITED_UNTIL.load(std::sync::atomic::Ordering::Relaxed)},
         "vless": vless,
         "vpn_subscriptions": vpn_subscriptions,
+        "vpn_ai_auto": s.vpn_ai_auto,
+        "vpn_ai_period_hours": s.vpn_ai_period_hours,
         "youtube": super::music::youtube_state(&app).await,
         "yandex_music": {
             "configured": !ym_token.is_empty(),

@@ -147,29 +147,31 @@ impl Vpn {
         let isolated = Vpn::new();
         let route = isolated.request(params).await?;
         if route["socks"].as_str().is_none() {
+            isolated.close_active().await;
             return Err("VPN: пустой тестовый маршрут".into());
         }
-        {
-            let mut routes = self.probe_routes.lock().unwrap();
-            if self.stopped.load(Ordering::SeqCst) {
-                return Err("модуль VPN остановлен".into());
-            }
-            routes.insert(id.clone(), isolated);
+        // stop() serializes with probe_open through probe_lock.
+        if self.stopped.load(Ordering::SeqCst) {
+            isolated.close_active().await;
+            return Err("модуль VPN остановлен".into());
         }
+        self.probe_routes.lock().unwrap().insert(id.clone(), isolated);
         let weak = Arc::downgrade(&self.probe_routes);
         let expires = id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(30)).await;
             if let Some(routes) = weak.upgrade() {
-                routes.lock().unwrap().remove(&expires);
+                let lease = routes.lock().unwrap().remove(&expires);
+                if let Some(lease) = lease { lease.close_active().await; }
             }
         });
         Ok(json!({"id": id, "route": route}))
     }
 
-    pub fn probe_close(&self, params: Value) -> Result<Value, String> {
+    pub async fn probe_close(&self, params: Value) -> Result<Value, String> {
         let id = params["id"].as_str().ok_or("VPN: нужен ID проверки")?;
-        self.probe_routes.lock().unwrap().remove(id);
+        let lease = self.probe_routes.lock().unwrap().remove(id);
+        if let Some(lease) = lease { lease.close_active().await; }
         Ok(json!({"ok":true}))
     }
 
@@ -322,13 +324,19 @@ impl Vpn {
         Ok(snapshot)
     }
 
+    async fn close_active(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let _apply = self.apply_lock.lock().await;
+        let live = self.active.lock().unwrap().take();
+        if let Some(live) = live { live.close().await; }
+    }
+
     pub async fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        self.probe_routes.lock().unwrap().clear();
-        let live = self.active.lock().unwrap().take();
-        if let Some(live) = live {
-            live.close().await;
-        }
+        let _guard = self.probe_lock.lock().await;
+        let leases = std::mem::take(&mut *self.probe_routes.lock().unwrap());
+        for (_, lease) in leases { lease.close_active().await; }
+        self.close_active().await;
     }
 }
 

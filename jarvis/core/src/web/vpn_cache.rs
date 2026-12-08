@@ -1,16 +1,17 @@
-//! Small, bounded cache of AI route checks. No VPN links, credentials, or response bodies.
+//! Durable, bounded regional verdicts. No VPN links, credentials or response bodies.
 use crate::settings::{Settings, SubscriptionFingerprint, VpnSubNode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::Mutex};
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, sync::Mutex, time::UNIX_EPOCH};
 
-pub const PERIOD: u64 = 4 * 3600;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const SAVE_PERIOD: u64 = 3600;
 type Entries = BTreeMap<String, BTreeMap<String, Entry>>;
+pub const SERVICES: [&str; 2] = ["gemini", "chatgpt"];
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Status { Available, RegionBlocked, AuthRequired, AuthError, RateLimited, NetworkError, Unsupported, ProbeUnavailable, Unknown }
+enum Status { Available, RegionBlocked, AuthRequired, AuthError, RateLimited, NetworkError, Unsupported, ProbeUnavailable, InvalidConfig, ProbeBusy, PluginStopped, ProbeTimeout, Unknown }
 impl Status {
     fn decisive(self) -> bool { matches!(self, Self::Available | Self::RegionBlocked) }
 }
@@ -46,101 +47,124 @@ struct Entry {
     #[serde(default)]
     fingerprint: SubscriptionFingerprint,
     checked_at: u64,
-    gemini: Service,
-    chatgpt: Service,
+    #[serde(default)]
+    gemini: Option<Service>,
+    #[serde(default)]
+    chatgpt: Option<Service>,
 }
 impl Entry {
-    fn merge(previous: Option<&Self>, v: &Value, now: u64, fingerprint: SubscriptionFingerprint) -> Self {
-        Self { checked_at: now, fingerprint,
-            gemini: Service::merge(previous.map(|p| &p.gemini), &v["services"]["gemini"], now),
-            chatgpt: Service::merge(previous.map(|p| &p.chatgpt), &v["services"]["chatgpt"], now),
-        }
+    fn service(&self, name: &str) -> Option<&Service> {
+        match name { "gemini" => self.gemini.as_ref(), "chatgpt" => self.chatgpt.as_ref(), _ => None }
     }
     fn view(&self) -> Value {
-        json!({"checked_at":self.checked_at,
-            "services":{"gemini":self.gemini.view(),"chatgpt":self.chatgpt.view()}})
+        let services: serde_json::Map<String, Value> = SERVICES.iter().filter_map(|&name| {
+            self.service(name).map(|service| (name.to_owned(), service.view()))
+        }).collect();
+        json!({"checked_at": self.checked_at, "services": services})
     }
 }
-pub struct Cache { path: PathBuf, data: Mutex<Entries> }
+struct State {
+    data: Entries,
+    dirty: bool,
+    last_save: Option<u64>,
+}
+pub struct Cache { path: PathBuf, state: Mutex<State> }
 
 impl Cache {
     pub fn new(dir: &Path) -> Self {
         let path = dir.join("vpn-ai-checks.json");
-        let data = fs::metadata(&path).ok().filter(|m| m.len() <= MAX_BYTES as u64)
-            .and_then(|_| fs::read(&path).ok())
+        let meta = fs::metadata(&path).ok().filter(|m| m.len() <= MAX_BYTES as u64);
+        let data = meta.as_ref().and_then(|_| fs::read(&path).ok())
             .and_then(|b| serde_json::from_slice::<Entries>(&b).ok()).unwrap_or_default();
-        Self { path, data: Mutex::new(data) }
+        let last_save = meta.and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        Self { path, state: Mutex::new(State { data, dirty: false, last_save }) }
     }
-    fn prune(data: &mut Entries, s: &Settings) {
-        data.retain(|id, entries| {
+    fn prune(state: &mut State, s: &Settings) {
+        let before: usize = state.data.values().map(|m| m.len()).sum();
+        state.data.retain(|id, entries| {
             let Some(sub) = s.vpn_subscriptions.iter().find(|sub| &sub.id == id) else { return false; };
             entries.retain(|id, entry| entry.fingerprint == sub.fingerprint && sub.nodes.iter().any(|n| &n.id == id && n.supported));
             !entries.is_empty()
         });
+        let after: usize = state.data.values().map(|m| m.len()).sum();
+        state.dirty |= before != after;
     }
     pub fn view(&self, s: &Settings) -> Value {
-        let mut d = self.data.lock().unwrap();
-        Self::prune(&mut d,s);
-        let mut result = serde_json::Map::new();
-        for (sub, nodes) in d.iter() {
-            result.insert(sub.clone(), Value::Object(nodes.iter().map(|(id,e)| (id.clone(),e.view())).collect()));
-        }
-        Value::Object(result)
+        let mut state = self.state.lock().unwrap();
+        Self::prune(&mut state,s);
+        Value::Object(state.data.iter().map(|(sub,nodes)| {
+            (sub.clone(),Value::Object(nodes.iter().map(|(id,e)| (id.clone(),e.view())).collect()))
+        }).collect())
     }
-    pub fn record(&self, s: &Settings, sub_id: &str, results: &serde_json::Map<String,Value>, now: u64, fingerprint: SubscriptionFingerprint) -> std::io::Result<()> {
-        let mut data = self.data.lock().unwrap();
-        Self::prune(&mut data,s);
-        if let Some(sub) = s.vpn_subscriptions.iter().find(|x| x.id == sub_id && x.fingerprint == fingerprint) {
-            for (id,v) in results {
-                if !v["services"].is_object() || !sub.nodes.iter().any(|n| n.id == *id && n.supported) { continue; }
-                let entries = data.entry(sub_id.into()).or_default();
-                let next = Entry::merge(entries.get(id),v,now,fingerprint);
-                entries.insert(id.clone(),next);
+    /// Memory updates are immediate. A single shared flush budget covers manual and automatic scans.
+    pub fn record(&self, s: &Settings, sub_id: &str, results: &serde_json::Map<String,Value>, now: u64, fingerprint: SubscriptionFingerprint) {
+        let mut state = self.state.lock().unwrap();
+        Self::prune(&mut state,s);
+        let Some(sub) = s.vpn_subscriptions.iter().find(|x| x.id == sub_id && x.fingerprint == fingerprint) else { return };
+        for (id,v) in results {
+            if !sub.nodes.iter().any(|n| n.id == *id && n.supported) { continue; }
+            for name in SERVICES {
+                let value = &v["services"][name];
+                if !value.is_object() { continue; }
+                let entry = state.data.entry(sub_id.into()).or_default().entry(id.clone()).or_insert_with(|| Entry {
+                    fingerprint, checked_at: now, gemini: None, chatgpt: None,
+                });
+                let slot = if name == "gemini" { &mut entry.gemini } else { &mut entry.chatgpt };
+                if slot.as_ref().is_some_and(|p| p.latest.checked_at > now) { continue; }
+                *slot = Some(Service::merge(slot.as_ref(), value, now));
+                entry.checked_at = entry.checked_at.max(now);
+                state.dirty = true;
             }
         }
-        let bytes = serde_json::to_vec(&*data).map_err(std::io::Error::other)?;
+    }
+    /// At most one successful atomic write per hour, including after process restart.
+    /// On disk failure, keep dirty results and retry on the next timed flush, not every node.
+    pub fn flush(&self, now: u64) -> std::io::Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        if !state.dirty { return Ok(false); }
+        if state.last_save.is_some_and(|at| now >= at && now - at < SAVE_PERIOD) { return Ok(false); }
+        let bytes = serde_json::to_vec(&state.data).map_err(std::io::Error::other)?;
         if bytes.len() > MAX_BYTES { return Err(std::io::Error::other("AI cache size limit")); }
-        // Keep the owner's 25 MiB flash reserve even while the atomic sibling
-        // is being written. Memory still retains the fresh status if disk is low.
         #[cfg(target_os = "linux")]
         {
             use std::{ffi::CString, os::unix::ffi::OsStrExt};
             let dir = self.path.parent().unwrap_or(Path::new("."));
             let c = CString::new(dir.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
             let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-            if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            if unsafe { libc::statvfs(c.as_ptr(), &mut stat) } != 0 { return Err(std::io::Error::last_os_error()); }
             let free = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-            if free < 25 * 1024 * 1024 + bytes.len() as u64 {
-                return Err(std::io::Error::other("AI cache flash reserve"));
-            }
+            if free < 25 * 1024 * 1024 + bytes.len() as u64 { return Err(std::io::Error::other("AI cache flash reserve")); }
         }
-        let result = jarvis_station::atomic(&self.path,&bytes);
-        if result.is_err() { let _ = fs::remove_file(self.path.with_extension("write")); }
-        result
+        jarvis_station::atomic(&self.path, &bytes)?;
+        state.dirty = false;
+        state.last_save = Some(now);
+        Ok(true)
     }
-    pub fn due(&self, s: &Settings, now: u64) -> Option<(String, Vec<VpnSubNode>, SubscriptionFingerprint)> {
-        let d = self.data.lock().unwrap();
-        let mut due = Vec::new();
+    /// One oldest due node/service, not a simultaneous sweep across exit IPs.
+    pub fn due(&self, s: &Settings, now: u64, configured: &[&str]) -> Option<(String, VpnSubNode, SubscriptionFingerprint, &'static str)> {
+        if !s.vpn_ai_auto { return None; }
+        let state = self.state.lock().unwrap();
+        let period = s.vpn_ai_period_hours.clamp(4,168) * 3600;
+        let mut oldest = None;
         for sub in &s.vpn_subscriptions {
             for node in sub.nodes.iter().filter(|n| n.supported) {
-                let at = d.get(&sub.id).and_then(|e| e.get(&node.id)).filter(|e| e.fingerprint == sub.fingerprint).map(|e| e.checked_at).unwrap_or(0);
-                if at == 0 || at > now || now.saturating_sub(at) >= PERIOD {
-                    due.push((at,sub,node));
+                for service in SERVICES.into_iter().filter(|name| configured.contains(name)) {
+                    let at = state.data.get(&sub.id).and_then(|e| e.get(&node.id))
+                        .filter(|e| e.fingerprint == sub.fingerprint).and_then(|e| e.service(service))
+                        .map(|r| r.latest.checked_at).unwrap_or(0);
+                    if at != 0 && at <= now && now - at < period { continue; }
+                    let priority = if at > now { 0 } else { at };
+                    if oldest.as_ref().is_none_or(|(best,_,_,_,_)| priority < *best) {
+                        oldest = Some((priority,sub,node,sub.fingerprint,service));
+                    }
                 }
             }
         }
-        due.sort_by_key(|(at,_,_)| if *at > now {0} else {*at});
-        let (_, sub, _) = due.first()?;
-        let id = sub.id.clone();
-        let fingerprint = sub.fingerprint;
-        let nodes = due.into_iter().filter(|(_,s,_)| s.id == id).take(2).map(|(_,_,n)| {
-            let mut n = n.clone();
-            n.link = crate::vpn_sub::effective_link(&n.link, fingerprint).into_owned();
-            n
-        }).collect();
-        Some((id,nodes,fingerprint))
+        let (_, sub, node, fingerprint, service) = oldest?;
+        let mut node = node.clone();
+        node.link = crate::vpn_sub::effective_link(&node.link, fingerprint).into_owned();
+        Some((sub.id.clone(),node,fingerprint,service))
     }
 }
 
@@ -155,47 +179,54 @@ mod tests {
         ], ..Default::default() });
         s
     }
+    fn record(cache: &Cache, s: &Settings, now: u64, service: &str, status: &str) {
+        let r = json!({"n1":{"services":{(service):{"status":status}},"error":"SECRET"}});
+        cache.record(s,"s1",r.as_object().unwrap(),now,SubscriptionFingerprint::Original);
+    }
     #[test]
-    fn cache_survives_reload_and_preserves_confirmed_result_on_timeout() {
+    fn disabled_by_default_and_due_per_service() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ai-cache-{}",crate::settings::rand_hex(8)));
+        let mut s = settings();
+        let cache = Cache::new(&dir);
+        assert!(cache.due(&s,10000,&SERVICES).is_none());
+        s.vpn_ai_auto = true;
+        assert!(cache.due(&s,10000,&[]).is_none());
+        assert_eq!(cache.due(&s,10000,&["gemini"]).unwrap().3,"gemini");
+        record(&cache,&s,10000,"gemini","region_blocked");
+        assert_eq!(cache.due(&s,10001,&SERVICES).unwrap().3,"chatgpt");
+        assert_eq!(cache.due(&s,10001,&["gemini"]).unwrap().1.id,"n2");
+        s.vpn_subscriptions[0].nodes.pop();
+        assert!(cache.due(&s,96399,&["gemini"]).is_none());
+        assert!(cache.due(&s,96400,&["gemini"]).is_some());
+        s.vpn_ai_period_hours=4;
+        assert!(cache.due(&s,24400,&["gemini"]).is_some());
+    }
+    #[test]
+    fn cache_preserves_confirmed_on_partial_failures_and_batches_disk_writes() {
         let dir = std::env::temp_dir().join(format!("jarvis-ai-cache-{}",crate::settings::rand_hex(8)));
         fs::create_dir_all(&dir).unwrap();
         let mut s = settings();
         let cache = Cache::new(&dir);
-        assert_eq!(cache.due(&s,10000).unwrap().1.len(),2);
-        let r = json!({"n1":{"ok":true,"ms":50,"mode":"vless","services":{"gemini":{"status":"region_blocked","code":400},"chatgpt":{"status":"available","code":200}},"error":"SECRET"}});
-        cache.record(&s,"s1",r.as_object().unwrap(),10000,SubscriptionFingerprint::Original).unwrap();
+        let now=crate::chatgpt_accounts::now() as u64;
+        record(&cache,&s,now,"gemini","region_blocked");
+        record(&cache,&s,now,"chatgpt","available");
+        assert!(cache.flush(now).unwrap());
         let cache = Cache::new(&dir);
-        let v = cache.view(&s);
-        assert_eq!(v["s1"]["n1"]["services"]["gemini"]["status"],"region_blocked");
+        record(&cache,&s,now+1,"gemini","network_error");
+        assert!(!cache.flush(now+1).unwrap());
+        let view=cache.view(&s);
+        assert_eq!(view["s1"]["n1"]["services"]["gemini"]["confirmed"]["status"],"region_blocked");
+        assert_eq!(view["s1"]["n1"]["services"]["chatgpt"]["status"],"available");
+        assert!(cache.flush(now+3601).unwrap());
+        assert!(!cache.flush(now+7200).unwrap());
+        let cache=Cache::new(&dir);
+        assert_eq!(cache.view(&s)["s1"]["n1"]["services"]["gemini"]["confirmed"]["status"],"region_blocked");
         assert!(!fs::read_to_string(&cache.path).unwrap().contains("SECRET"));
-        assert_eq!(cache.due(&s,24399).unwrap().1[0].id,"n2");
-        assert_eq!(cache.due(&s,24400).unwrap().1.len(),2);
-        // A restart / backwards clock must not permanently suppress updates.
-        assert_eq!(cache.due(&s,9999).unwrap().1.len(),2);
-        let all = json!({"n2":{"ok":true,"services":{"gemini":{"status":"available"},"chatgpt":{"status":"region_blocked"}}}});
-        cache.record(&s,"s1",all.as_object().unwrap(),10001,SubscriptionFingerprint::Original).unwrap();
-        assert!(cache.due(&s,24399).is_none());
-        assert_eq!(cache.due(&s,24400).unwrap().1[0].id,"n1");
-        // Fast ping has no service fields and cannot invalidate or refresh region history.
-        let ping = json!({"n1":{"ok":false,"mode":"tcp","ms":3000}});
-        cache.record(&s,"s1",ping.as_object().unwrap(),20000,SubscriptionFingerprint::Original).unwrap();
-        assert_eq!(cache.view(&s)["s1"]["n1"]["checked_at"],10000);
-        assert_eq!(cache.view(&s)["s1"]["n1"]["services"]["gemini"]["status"],"region_blocked");
-        let r = json!({"n1":{"ok":false,"services":{"gemini":{"status":"network_error"},"chatgpt":{"status":"auth_error"}}}});
-        cache.record(&s,"s1",r.as_object().unwrap(),24400,SubscriptionFingerprint::Original).unwrap();
-        let v = Cache::new(&dir).view(&s);
-        assert_eq!(v["s1"]["n1"]["services"]["gemini"]["status"],"network_error");
-        assert_eq!(v["s1"]["n1"]["services"]["gemini"]["confirmed"]["checked_at"],10000);
-        assert_eq!(v["s1"]["n1"]["services"]["gemini"]["confirmed"]["status"],"region_blocked");
-        s.vpn_subscriptions[0].fingerprint = SubscriptionFingerprint::Chrome;
-        assert_eq!(cache.due(&s,24401).unwrap().1.len(),2);
+        record(&cache,&s,now+7200,"gemini","available");
+        assert_eq!(cache.view(&s)["s1"]["n1"]["services"]["gemini"]["confirmed"]["status"],"available");
+        s.vpn_subscriptions[0].fingerprint=SubscriptionFingerprint::Chrome;
         assert!(cache.view(&s)["s1"]["n1"].is_null());
-        // A late response from the previous TLS profile cannot populate the new cache.
-        cache.record(&s,"s1",r.as_object().unwrap(),24401,SubscriptionFingerprint::Original).unwrap();
-        assert!(cache.view(&s)["s1"]["n1"].is_null());
-        cache.record(&s,"s1",r.as_object().unwrap(),24402,SubscriptionFingerprint::Chrome).unwrap();
-        assert_eq!(cache.view(&s)["s1"]["n1"]["checked_at"],24402);
-        s.vpn_subscriptions[0].nodes.remove(0);
+        record(&cache,&s,now+7201,"gemini","region_blocked");
         assert!(cache.view(&s)["s1"]["n1"].is_null());
         fs::remove_dir_all(dir).unwrap();
     }

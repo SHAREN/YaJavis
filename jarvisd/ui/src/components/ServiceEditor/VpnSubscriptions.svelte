@@ -13,7 +13,15 @@
   let busySub = $state({});
   let selecting = $state("");
   let pingResults = $state({});
+  let tcpResults = $state({});
   let aiResults = $state({});
+  let configuredAI = $state([]);
+  let readyAI = $state([]);
+  let configuredLoaded = $state(false);
+  let savingMonitor = $state(false);
+  let cancelRequested = $state(false);
+  let activeScan = null;
+  let scanToken = "";
   let expanded = $state({});
   let filters = $state({});
   let sortLatency = $state({});
@@ -28,7 +36,12 @@
     const epoch = scanEpoch;
     try {
       const result = await api("GET", "/api/vpn/ai-checks");
-      if (!scanRunning && epoch === scanEpoch) aiResults = result.results || {};
+      if (!scanRunning && epoch === scanEpoch) {
+        aiResults = result.results || {};
+        configuredAI = result.configured || [];
+        readyAI = result.ready || [];
+        configuredLoaded = true;
+      }
     } catch { /* keep last visible results on transient panel error */ }
     finally { polling = false; }
   }
@@ -40,7 +53,14 @@
     }, 60000);
     const visible = () => { if (!document.hidden) { now = Math.floor(Date.now()/1000); refreshChecks(); } };
     document.addEventListener("visibilitychange", visible);
-    return () => { clearInterval(timer); document.removeEventListener("visibilitychange",visible); };
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange",visible);
+      if (activeScan === "ai") {
+        cancelRequested = true;
+        void api("POST", "/api/vpn/ai-checks/cancel", {scan_id:scanToken}).catch(() => {});
+      } else if (activeScan) cancelRequested = true;
+    };
   });
   function age(ts) {
     if (!ts) return "ещё не проверен";
@@ -52,7 +72,26 @@
     return `${Math.floor(h / 24)} дн назад`;
   }
   function remembered(result) {
-    return result?.confirmed || result;
+    return result?.confirmed || null;
+  }
+  function blocked(result, service) {
+    return configuredAI.includes(service) && remembered(result)?.status === "region_blocked";
+  }
+  async function saveMonitor(patch) {
+    if (savingMonitor) return;
+    savingMonitor = true;
+    try {
+      await api("PUT", "/api/settings", patch);
+      await refresh();
+    } catch (error) { toast(error.message, true); }
+    finally { savingMonitor = false; }
+  }
+  async function cancelScan() {
+    cancelRequested = true;
+    if (activeScan === "ai") {
+      try { await api("POST", "/api/vpn/ai-checks/cancel", {scan_id:scanToken}); }
+      catch (error) { toast(error.message, true); }
+    }
   }
   function confirmedText(result) {
     if (!result?.confirmed || result.status === "available" || result.status === "region_blocked") return "";
@@ -63,12 +102,11 @@
     auth_required: "нужна авторизация", auth_error: "ошибка авторизации",
     rate_limited: "лимит запросов", network_error: "нет ответа",
     unsupported: "не поддерживается", probe_unavailable: "тест недоступен",
+    invalid_config: "ошибка конфигурации", probe_busy: "проверка занята",
+    plugin_stopped: "плагин остановлен", probe_timeout: "таймаут открытия туннеля",
     unknown: "не определено"
   };
   function serviceLabel(result) { return serviceLabels[result?.status] || "не проверен"; }
-  function serviceClass(result) {
-    return result?.status === "available" ? styles.ok : result?.status === "region_blocked" ? styles.bad : styles.warn;
-  }
   function serviceTitle(result) {
     if (!result) return "Проверка ещё не выполнялась";
     return [serviceLabel(result), result.code ? `HTTP ${result.code}` : "", result.checked_at ? formatUpdated(result.checked_at) : ""].filter(Boolean).join(" · ");
@@ -96,7 +134,7 @@
 
   function visibleNodes(sub) {
     const query = (filters[sub.id] || "").trim().toLowerCase();
-    const resMap = pingResults[sub.id] || {};
+    const resMap = {...(tcpResults[sub.id] || {}), ...(pingResults[sub.id] || {})};
     let list = (sub.nodes || []).filter((n) => {
       if (!query) return true;
       return [n.name, n.host, n.network, n.security, n.sni]
@@ -167,37 +205,47 @@
     }
   }
 
-  async function pingSub(sub, checkServices = false) {
+  async function pingSub(sub, checkServices = false, tcpOnly = false) {
     if (busySub[sub.id] || scanRunning) return;
+    if (checkServices && !readyAI.length) { toast("Нет AI-сервисов с действующей авторизацией (или действует пауза после ошибки)", true); return; }
+    if (checkServices && !window.confirm("Проверка отправляет запросы с вашей авторизацией через разные IP подписки. Это может вызвать проверки безопасности аккаунта. Продолжить?")) return;
     scanRunning = true;
+    cancelRequested = false;
+    activeScan = checkServices ? "ai" : tcpOnly ? "tcp" : "ping";
+    scanToken = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join("");
     scanEpoch++;
-    busySub = { ...busySub, [sub.id]: checkServices ? "ai" : "ping" };
+    busySub = { ...busySub, [sub.id]: activeScan };
     expanded = { ...expanded, [sub.id]: true };
     const nodes = checkServices ? (sub.nodes || []).filter(n => n.supported) : (sub.nodes || []);
-    const batchSize = checkServices ? 2 : 8;
+    const batchSize = checkServices ? 1 : tcpOnly ? 8 : 4;
     const results = {};
     scanProgress = { ...scanProgress, [sub.id]: { done: 0, total: nodes.length } };
     try {
-      for (let i = 0; i < nodes.length; i += batchSize) {
+      for (let i = 0; i < nodes.length && !cancelRequested; i += batchSize) {
         const res = await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/ping`, {
-          node_ids: nodes.slice(i, i + batchSize).map(n => n.id), check_services: checkServices
+          node_ids: nodes.slice(i, i + batchSize).map(n => n.id), check_services: checkServices, tcp_only: tcpOnly, scan_id: scanToken
         });
         Object.assign(results, res.results || {});
         if (checkServices) {
           aiResults = { ...aiResults, [sub.id]: { ...(aiResults[sub.id] || {}), ...results } };
+        } else if (tcpOnly) {
+          tcpResults = { ...tcpResults, [sub.id]: { ...(tcpResults[sub.id] || {}), ...results } };
         } else {
           pingResults = { ...pingResults, [sub.id]: { ...(pingResults[sub.id] || {}), ...results } };
         }
         scanProgress = { ...scanProgress, [sub.id]: { done: Math.min(i + batchSize, nodes.length), total: nodes.length } };
       }
       const entries = Object.values(results);
-      if (checkServices) toast(`AI: проверено ${entries.length} узлов`);
-      else toast(`TCP-пинг: доступно ${entries.filter(x => x.ok).length} из ${entries.length}`);
+      if (cancelRequested) toast("Проверка остановлена");
+      else if (checkServices) toast(`AI: проверено ${entries.length} узлов`);
+      else toast(`${tcpOnly ? "TCP-пинг" : "VPN"}: доступно ${entries.filter(x => x.ok).length} из ${entries.length}`);
     } catch (error) {
       toast(error.message, true);
     } finally {
       busySub = { ...busySub, [sub.id]: "" };
       scanRunning = false;
+      activeScan = null;
+      scanToken = "";
       now = Math.floor(Date.now()/1000);
       await refreshChecks();
     }
@@ -212,6 +260,7 @@
     try {
       await api("POST", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}/fingerprint`, { fingerprint });
       pingResults = { ...pingResults, [sub.id]: {} };
+      tcpResults = { ...tcpResults, [sub.id]: {} };
       aiResults = { ...aiResults, [sub.id]: {} };
       scanEpoch++;
       await refresh();
@@ -231,6 +280,9 @@
       const nextPing = { ...pingResults };
       delete nextPing[sub.id];
       pingResults = nextPing;
+      const nextTcp = {...tcpResults};
+      delete nextTcp[sub.id];
+      tcpResults = nextTcp;
       const nextAI = { ...aiResults };
       delete nextAI[sub.id];
       aiResults = nextAI;
@@ -297,17 +349,42 @@
       <input type="checkbox" bind:checked={sendHwid} disabled={adding} />
       <span>Отправлять HWID устройства (для подписок с лимитом устройств)</span>
     </label>
-    <small class="muted">Пинг — только TCP-соединение с сервером. Gemini API и ChatGPT проверяются в фоне примерно раз в 4 часа, даже при закрытой панели. Последние подтверждённые статусы сохраняются после перезагрузки. Во время диалога фоновая проверка откладывается.</small>
+    <small class="muted">TCP-пинг проверяет только порт. «Проверить VPN» проверяет реальный туннель. Региональная блокировка отмечается перечёркнутым названием сервиса; последняя подтверждённая оценка сохраняется, даже если узел офлайн.</small>
     <small class="muted">Поддерживаются Base64 и обычный список <code>vless://</code>. Ссылка и ключи хранятся только на колонке и скрыты в диагностике.</small>
   </form>
 
   {#if subs.length > 0}
+    <div class={styles.monitorSettings}>
+      <label class={styles.hwidToggle}>
+        <input type="checkbox" checked={Boolean(snapshot.vpn_ai_auto)} disabled={savingMonitor}
+          onchange={(event) => {
+            const enabled = event.currentTarget.checked;
+            event.currentTarget.checked = Boolean(snapshot.vpn_ai_auto);
+            if (!enabled || window.confirm("Фоновые проверки используют вашу авторизацию через разные IP подписки. Возможны проверки безопасности аккаунта. Включить?")) {
+              void saveMonitor({vpn_ai_auto: enabled});
+            }
+          }} />
+        <span>Фоновая проверка регионов AI</span>
+      </label>
+      <label class={styles.hwidToggle}>
+        <span>Интервал для сервиса/узла</span>
+        <input type="number" min="4" max="168" step="1" value={snapshot.vpn_ai_period_hours || 24}
+          disabled={savingMonitor} onchange={(event) => {
+            const hours = Number(event.currentTarget.value);
+            event.currentTarget.value = String(snapshot.vpn_ai_period_hours || 24);
+            if (Number.isInteger(hours) && hours >= 4 && hours <= 168) void saveMonitor({vpn_ai_period_hours: hours});
+          }} aria-label="Интервал проверки AI, часы" />
+        <span>ч</span>
+      </label>
+      <small class="muted">По умолчанию выключено. После включения — не чаще 10 фоновых запросов в час; каждая пара сервер/сервис — примерно раз в сутки (настраивается). Только настроенные сервисы.</small>
+    </div>
     <div class={styles.list}>
       {#each subs as sub (sub.id)}
         {@const open = isExpanded(sub)}
         {@const nodes = sub.nodes || []}
         {@const resMap = pingResults[sub.id] || {}}
-        {@const hasPings = Object.keys(resMap).length > 0}
+        {@const tcpMap = tcpResults[sub.id] || {}}
+        {@const hasPings = Object.keys(resMap).length > 0 || Object.keys(tcpMap).length > 0}
         {@const filtered = visibleNodes(sub)}
         {@const busy = busySub[sub.id] || ""}
         <div class={styles.sub}>
@@ -326,11 +403,17 @@
                 {#if busy === "refresh"}<span class="spin"></span>{:else}{@html icon("refresh")}{/if}Обновить
               </button>
               <button type="button" class="btn sm" disabled={Boolean(busy) || scanRunning || !nodes.length} onclick={() => pingSub(sub)}>
-                {#if busy === "ping"}<span class="spin"></span>Пинг {scanProgress[sub.id]?.done ?? 0}/{nodes.length}{:else}Проверить пинг{/if}
+                {#if busy === "ping"}<span class="spin"></span>Пинг {scanProgress[sub.id]?.done ?? 0}/{nodes.length}{:else}Проверить VPN{/if}
               </button>
-              <button type="button" class="btn sm ghost" disabled={Boolean(busy) || scanRunning || !nodes.some(n => n.supported)} onclick={() => pingSub(sub, true)}>
-                {#if busy === "ai"}<span class="spin"></span>AI {scanProgress[sub.id]?.done ?? 0}/{scanProgress[sub.id]?.total ?? 0}{:else}Перепроверить регионы AI{/if}
-              </button>
+              <button type="button" class="btn sm ghost" disabled={Boolean(busy) || scanRunning || !nodes.length} onclick={() => pingSub(sub, false, true)}>{#if busy === "tcp"}<span class="spin"></span>TCP {scanProgress[sub.id]?.done ?? 0}/{nodes.length}{:else}TCP-пинг{/if}</button>
+              {#if !configuredLoaded || configuredAI.length}
+                <button type="button" class="btn sm ghost" disabled={Boolean(busy) || scanRunning || !configuredAI.length || !nodes.some(n => n.supported)} onclick={() => pingSub(sub, true)}>
+                  {#if busy === "ai"}<span class="spin"></span>AI {scanProgress[sub.id]?.done ?? 0}/{scanProgress[sub.id]?.total ?? 0}{:else}Регионы AI{/if}
+                </button>
+              {/if}
+              {#if busy === "ai" || busy === "ping" || busy === "tcp"}
+                <button type="button" class="btn sm ghost" disabled={cancelRequested} onclick={cancelScan}>{cancelRequested ? "Останавливаю…" : "Отменить"}</button>
+              {/if}
               <button type="button" class="btn sm ghost danger" disabled={Boolean(busy)} onclick={() => removeSub(sub)} aria-label={`Удалить подписку ${sub.name}`}>
                 {@html icon("trash")}
               </button>
@@ -395,6 +478,7 @@
             <div class={styles.nodes}>
               {#each filtered as node (node.id)}
                 {@const ping = resMap[node.id]}
+                {@const tcp = tcpMap[node.id]}
                 {@const ai = aiResults[sub.id]?.[node.id]}
                 {@const busySelect = selecting === `${sub.id}:${node.id}`}
                 <div class={[styles.node, { [styles.active]: node.active, [styles.disabled]: !node.supported }]}>
@@ -407,28 +491,36 @@
                       {#if !node.supported}
                         <span class={[styles.pill, styles.warn]}>не поддерживается</span>
                       {/if}
+                      {#if tcp}
+                        <span class={[styles.pill, tcp.ok ? styles.ok : styles.bad]} title="TCP-порт; состояние туннеля проверяется отдельно">{tcp.ok ? tcp.ms + " мс · TCP" : "TCP: " + (tcp.error || "нет связи")}</span>
+                      {/if}
                       {#if ping}
                         {#if ping.ok}
-                          <span class={[styles.pill, styles.ok]}>{ping.ms} мс · {(ping.mode || "tcp").toUpperCase()}</span>
+                          <span class={[styles.pill, styles.ok]} title={ping.mode === "tcp" ? "TCP-порт отвечает, VPN не проверен" : "Проверен VPN-туннель"}>{ping.ms} мс · {(ping.mode || "vpn").toUpperCase()}</span>
                         {:else}
-                          <span class={[styles.pill, styles.bad]}>{ping.error || "нет связи"}</span>
+                          <span class={[styles.pill, styles.bad]}>{ping.mode === "tcp" ? "TCP" : "VPN"}: {serviceLabels[ping.error] || ping.error || "нет связи"}</span>
                         {/if}
                       {/if}
                     </div>
                     <small class={styles.nodeMeta}>
                       {node.host}:{node.port} · {node.network || "tcp"} + {node.security || "none"}{#if node.sni} · {node.sni}{/if}
                     </small>
-                    {#if node.supported}
-                      <div class={styles.serviceStatus}>
-                        <span class={[styles.pill, serviceClass(remembered(ai?.services?.gemini))]} title={serviceTitle(remembered(ai?.services?.gemini))}>Gemini API: {serviceLabel(remembered(ai?.services?.gemini))}</span>
-                        {#if ai?.services?.gemini}<small class={styles.nodeMeta}>{age(remembered(ai.services.gemini).checked_at)}</small>{/if}
-                        {#if confirmedText(ai?.services?.gemini)}<small class={styles.nodeMeta}>Gemini: {confirmedText(ai?.services?.gemini)}</small>{/if}
-                        <span class={[styles.pill, serviceClass(remembered(ai?.services?.chatgpt))]} title={serviceTitle(remembered(ai?.services?.chatgpt))}>ChatGPT: {serviceLabel(remembered(ai?.services?.chatgpt))}</span>
-                        {#if ai?.services?.chatgpt}<small class={styles.nodeMeta}>{age(remembered(ai.services.chatgpt).checked_at)}</small>{/if}
-                        {#if confirmedText(ai?.services?.chatgpt)}<small class={styles.nodeMeta}>ChatGPT: {confirmedText(ai?.services?.chatgpt)}</small>{/if}
+                    {#if node.supported && (blocked(ai?.services?.gemini, "gemini") || blocked(ai?.services?.chatgpt, "chatgpt"))}
+                      <div class={styles.regionIcons}>
+                        {#each [{id:"gemini",name:"Gemini"},{id:"chatgpt",name:"ChatGPT"}] as service (service.id)}
+                          {@const result = ai?.services?.[service.id]}
+                          {#if blocked(result, service.id)}
+                            <span class={styles.regionBlocked} role="img" aria-label={service.name + ": региональная блокировка"} title={service.name + " · " + serviceTitle(remembered(result)) + (confirmedText(result) ? " · " + confirmedText(result) : "")}>
+                              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                {#if service.id === "gemini"}<path d="M12 2c1.5 6 3.9 8.5 10 10-6.1 1.5-8.5 4-10 10-1.5-6-3.9-8.5-10-10 6.1-1.5 8.5-4 10-10Z"/>{:else}<path d="M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-8l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/>{/if}
+                                <path d="M3 3l18 18" class={styles.regionSlash}/>
+                              </svg>
+                              <span>{service.name}</span>
+                            </span>
+                          {/if}
+                        {/each}
                       </div>
                     {/if}
-                    {#if node.supported}<small class={styles.nodeMeta} title={formatUpdated(ai?.checked_at)}>{ai?.checked_at ? "AI: последняя попытка " + age(ai.checked_at) : "AI: ещё не проверен"}</small>{/if}
                     {#if !node.supported && node.error}
                       <span class={styles.nodeErr}>{node.error}</span>
                     {/if}

@@ -251,6 +251,27 @@
   flex: none;
 }
 
+.monitorSettings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 8px 0;
+}
+.monitorSettings input[type="number"] { width: 70px; }
+.monitorSettings small { flex-basis: 100%; }
+.regionIcons { display: flex; flex-wrap: wrap; gap: 8px; }
+.regionBlocked {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--bad);
+  text-decoration: line-through;
+}
+.regionBlocked svg { width: 15px; height: 15px; }
+.regionSlash { stroke-width: 2.4px; }
+
 .toggleBtn {
   justify-self: start;
 }

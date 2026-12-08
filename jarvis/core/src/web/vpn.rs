@@ -9,8 +9,8 @@ use axum::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -486,13 +486,13 @@ pub async fn select_subscription_node(
 
 async fn tcp_latency(host: &str, port: u16, timeout: Duration) -> Value {
     if host.trim().is_empty() || port == 0 {
-        return json!({"ok": false, "error": "неверный адрес узла"});
+        return json!({"ok": false, "mode":"tcp", "error": "неверный адрес узла"});
     }
     let started = Instant::now();
     match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await {
         Ok(Ok(_)) => json!({"ok": true, "ms": started.elapsed().as_millis() as u64, "mode": "tcp"}),
-        Ok(Err(e)) => json!({"ok": false, "error": format!("TCP: {e}")}),
-        Err(_) => json!({"ok": false, "error": "таймаут"}),
+        Ok(Err(_)) => json!({"ok": false, "mode":"tcp", "error": "TCP: нет связи"}),
+        Err(_) => json!({"ok": false, "mode":"tcp", "error": "таймаут"}),
     }
 }
 
@@ -518,10 +518,84 @@ impl AiProbeAuth {
             let access = s.chatgpt["access"].as_str()?.to_owned();
             let account = s.chatgpt["account"].as_str()?.to_owned();
             if access.is_empty() || account.is_empty() { return None; }
+            if s.chatgpt_accounts.iter().any(|a| a.id == s.chatgpt_active && a.status == "auth") {
+                return None;
+            }
             Some((access, account))
         })();
         Self { gemini, chatgpt }
     }
+    fn configured(&self) -> Vec<&'static str> {
+        super::vpn_cache::SERVICES.into_iter().filter(|name| match *name {
+            "gemini" => self.gemini.is_some(), "chatgpt" => self.chatgpt.is_some(), _ => false,
+        }).collect()
+    }
+}
+
+// Only in-memory digests and deadlines: no credentials or account IDs in logs/cache.
+#[derive(Default)]
+pub(super) struct AuthPause(Mutex<HashMap<String, ([u8;32], Instant)>>);
+impl AuthPause {
+    fn blocked(&self, name: &str, digest: [u8;32]) -> bool {
+        self.0.lock().unwrap().get(name).is_some_and(|(key, until)| *key == digest && *until > Instant::now())
+    }
+    fn observe(&self, name: &str, digest: [u8;32], status: &str) {
+        let seconds = match status { "auth_error" => 86400, "rate_limited" => 3600, _ => return };
+        self.0.lock().unwrap().insert(name.to_string(), (digest, Instant::now()+Duration::from_secs(seconds)));
+    }
+}
+impl AiProbeAuth {
+    fn digest(&self, name: &str) -> Option<[u8;32]> {
+        use sha2::{Digest, Sha256};
+        let mut h=Sha256::new();
+        match name {
+            "gemini" => h.update(self.gemini.as_ref()?.as_bytes()),
+            "chatgpt" => {
+                let (token,account)=self.chatgpt.as_ref()?;
+                h.update(token.as_bytes());
+                h.update([0]);
+                h.update(account.as_bytes());
+            }
+            _ => return None,
+        }
+        Some(h.finalize().into())
+    }
+}
+fn probe_auth(app: &App, s: &Settings) -> AiProbeAuth {
+    let mut auth=AiProbeAuth::from_settings(s);
+    auth.gemini=app.engine.gemini_pool.probe_key(&s.gemini_keys,&s.gemini_key,crate::chatgpt_accounts::now());
+    if auth.digest("gemini").is_some_and(|d| app.vpn_ai_auth_pause.blocked("gemini",d)) { auth.gemini=None; }
+    if auth.digest("chatgpt").is_some_and(|d| app.vpn_ai_auth_pause.blocked("chatgpt",d)) { auth.chatgpt=None; }
+    auth
+}
+
+// Cancellation remains scoped to the requesting scan, including when a cancel
+// arrives before its first HTTP request. Background cancellation is independent.
+enum AiCancel {
+    Manual { id: String, rx: tokio::sync::watch::Receiver<VecDeque<String>> },
+    Background(tokio::sync::watch::Receiver<u64>),
+}
+impl AiCancel {
+    fn cancelled(&self) -> bool {
+        match self {
+            Self::Manual{id,rx} => rx.borrow().contains(id),
+            Self::Background(rx) => rx.has_changed().unwrap_or(true),
+        }
+    }
+    async fn wait(&mut self) {
+        match self {
+            Self::Manual{id,rx} => {
+                loop {
+                    if rx.borrow().contains(id) { return; }
+                    if rx.changed().await.is_err() { return; }
+                }
+            }
+            Self::Background(rx) => { let _=rx.changed().await; }
+        }
+    }
+}
+fn scan_id(v: &Value) -> Option<&str> {
+    v["scan_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
 
 fn service_result(status: &str, code: Option<u16>, ms: u64) -> Value {
@@ -576,7 +650,7 @@ async fn check_ai(client: &reqwest::Client, service: &str, auth: &AiProbeAuth) -
                 .header("Accept","application/json").header("User-Agent","codex-cli");
             match &auth.chatgpt {
                 Some((token, account)) => (request.bearer_auth(token).header("ChatGPT-Account-Id",account), true),
-                None => (request, false),
+                None => return service_result("auth_required",None,0),
             }
         }
         _ => return service_result("unknown",None,0),
@@ -599,53 +673,107 @@ async fn check_ai(client: &reqwest::Client, service: &str, auth: &AiProbeAuth) -
     service_result(if !authenticated && status == "auth_error" {"auth_required"} else {status},Some(code),elapsed())
 }
 
-fn unavailable_ai(status: &str) -> Value {
-    json!({"gemini":service_result(status,None,0),"chatgpt":service_result(status,None,0)})
+// Classify a fixed set of errors, not raw RPC text (which might contain a link).
+fn probe_error_status(error: &str) -> &'static str {
+    let e = error.to_lowercase();
+    if e.contains("остановлен") || e.contains("stopped") { "plugin_stopped" }
+    else if e.contains("проверка узлов уже выполняется") { "probe_busy" }
+    else if e.contains("таймаут") || e.contains("timeout") || e.contains("timed out") { "probe_timeout" }
+    else if e.contains("неверн") || e.contains("некоррект") || e.contains("ссылка") || e.contains("invalid") || e.contains("unsupported") { "invalid_config" }
+    else { "probe_unavailable" }
 }
-async fn probe_node_ai(provider: Option<crate::plugins::Runtime>, node: &crate::settings::VpnSubNode, auth: &AiProbeAuth) -> Value {
-    if !node.supported { return unavailable_ai("unsupported"); }
-    let Some(provider) = provider else { return unavailable_ai("probe_unavailable"); };
-    let Ok(lease) = provider.request("vpn.probe_open",json!({"link":node.link}),Duration::from_secs(5)).await else {
-        return unavailable_ai("probe_unavailable");
+fn unavailable_ai(services: &[&str], status: &str) -> Map<String, Value> {
+    services.iter().map(|name| (name.to_string(), service_result(status,None,0))).collect()
+}
+async fn probe_node_ai(app: &App, node: &crate::settings::VpnSubNode, requested: &[&str],
+    cancel: &mut AiCancel) -> Map<String, Value> {
+    let auth = app.store.with(|s| probe_auth(app,s));
+    let configured = auth.configured();
+    let services: Vec<_> = requested.iter().copied().filter(|s| configured.contains(s)).collect();
+    if services.is_empty() || cancel.cancelled() { return Map::new(); }
+    if !node.supported { return unavailable_ai(&services,"unsupported"); }
+    let provider = match crate::vpn::vpn_provider(&app.plugins) {
+        Ok(provider) => provider, Err(_) => return unavailable_ai(&services,"plugin_stopped"),
     };
-    let Some(id) = lease["id"].as_str() else { return unavailable_ai("probe_unavailable"); };
-    let result = match serde_json::from_value::<crate::vpn::Tunnel>(lease["route"].clone()) {
-        Ok(tunnel) if tunnel.valid() => {
-            match route_client(&Route::Tunnel(tunnel),PROBE_TIMEOUT) {
-                Ok(client) => {
-                    let (gemini,chatgpt) = tokio::join!(check_ai(&client,"gemini",auth),check_ai(&client,"chatgpt",auth));
-                    json!({"gemini":gemini,"chatgpt":chatgpt})
-                }
-                Err(_) => unavailable_ai("probe_unavailable"),
-            }
+    // Finish the bounded open RPC even after cancellation, so any returned lease is closed.
+    let lease = match provider.request("vpn.probe_open",json!({"link":node.link}),Duration::from_secs(5)).await {
+        Ok(lease) => lease, Err(error) => return unavailable_ai(&services,probe_error_status(&error)),
+    };
+    let Some(id) = lease["id"].as_str() else { return unavailable_ai(&services,"probe_unavailable"); };
+    let mut result = Map::new();
+    if let Some(client) = serde_json::from_value::<crate::vpn::Tunnel>(lease["route"].clone())
+        .ok().filter(|t|t.valid()).and_then(|t|route_client(&Route::Tunnel(t),PROBE_TIMEOUT).ok()) {
+        for name in services {
+            if cancel.cancelled() { break; }
+            // Re-read auth before each request; expired/removed/rejected credentials are never sent.
+            let auth = app.store.with(|s| probe_auth(app,s));
+            let Some(digest)=auth.digest(name) else { continue };
+            let value = tokio::select! {
+                biased;
+                _ = cancel.wait() => break,
+                value = check_ai(&client,name,&auth) => value,
+            };
+            app.vpn_ai_auth_pause.observe(name,digest,value["status"].as_str().unwrap_or(""));
+            result.insert(name.to_string(),value);
         }
-        _ => unavailable_ai("probe_unavailable"),
-    };
+    } else {
+        result = unavailable_ai(&services,"probe_unavailable");
+    }
+    // Normal completion and cancellation share the awaited close path.
+    // The plugin TTL is the bounded fallback for an interrupted RPC/client disconnect.
     let _ = provider.request("vpn.probe_close",json!({"id":id}),Duration::from_secs(3)).await;
     result
 }
 
 pub async fn cached_ai_checks(State(app): State<App>) -> Response {
     let results = app.store.with(|s| app.vpn_ai_cache.view(s));
-    super::reply(StatusCode::OK, json!({"results":results}))
+    let (configured,ready)=app.store.with(|s| {
+        let mut configured=Vec::new();
+        if !crate::gemini_pool::effective_keys(&s.gemini_keys,&s.gemini_key).is_empty() { configured.push("gemini"); }
+        if s.chatgpt["account"].as_str().is_some_and(|x| !x.is_empty())
+            && ["refresh","access"].iter().any(|k| s.chatgpt[*k].as_str().is_some_and(|x|!x.is_empty())) { configured.push("chatgpt"); }
+        (configured,probe_auth(&app,s).configured())
+    });
+    super::reply(StatusCode::OK, json!({"results":results,"configured":configured,"ready":ready}))
+}
+
+pub async fn cancel_ai_checks(State(app): State<App>, Json(input): Json<Value>) -> Response {
+    let Some(id)=scan_id(&input) else { return bad("Нужен ID проверки") };
+    app.vpn_ai_cancel.send_modify(|ids| {
+        if !ids.iter().any(|x| x == id) { ids.push_back(id.to_string()); }
+        while ids.len()>32 { ids.pop_front(); }
+    });
+    ok()
 }
 
 fn save_ai_results(app: &App, sub_id: &str, results: &Map<String,Value>, fingerprint: crate::settings::SubscriptionFingerprint) {
     let now = crate::chatgpt_accounts::now();
     if now < 1_577_836_800 { return; } // Do not persist results before clock sync.
-    if app.store.with(|s| app.vpn_ai_cache.record(s,sub_id,results,now as u64,fingerprint)).is_err() {
-        log::warn!("VPN AI: не удалось сохранить компактный кеш проверок");
-    }
+    app.store.with(|s| app.vpn_ai_cache.record(s,sub_id,results,now as u64,fingerprint));
 }
 
-async fn ping_batch(targets: Vec<crate::settings::VpnSubNode>) -> Map<String,Value> {
-    let sem = Arc::new(Semaphore::new(8));
+async fn ping_batch(targets: Vec<crate::settings::VpnSubNode>, provider: Option<crate::plugins::Runtime>, tcp_only: bool) -> Map<String,Value> {
+    let sem = Arc::new(Semaphore::new(if tcp_only {8} else {4}));
     let mut set = tokio::task::JoinSet::new();
     for node in targets {
         let permit = sem.clone();
+        let provider = provider.clone();
         set.spawn(async move {
             let _guard = permit.acquire_owned().await.ok();
-            ping_sub_node(node).await
+            if tcp_only { return ping_sub_node(node).await; }
+            if !node.supported { return (node.id,json!({"ok":false,"error":"не поддерживается","mode":"vpn"})); }
+            let Some(provider) = provider else { return (node.id,json!({"ok":false,"error":"плагин VPN недоступен","mode":"vpn"})); };
+            let res = match provider.request("vpn.probe",json!({"link":node.link,"timeout_ms":5000}),Duration::from_secs(6)).await {
+                Ok(val) => {
+                    let mode = match val["mode"].as_str() { Some("vless"|"socks5"|"http"|"https") => val["mode"].as_str().unwrap(), _ => "vpn" };
+                    let mut out = json!({"ok":val["ok"].as_bool().unwrap_or(false),"mode":mode});
+                    if let Some(ms)=val["ms"].as_u64() { out["ms"]=json!(ms); }
+                    if out["ok"] != true { out["error"]=json!("VPN-туннель не отвечает"); }
+                    out
+                }
+                Err(error) => json!({"ok":false,"mode":"vpn","error":probe_error_status(&error)}),
+            };
+            (node.id,res)
         });
     }
     let mut results = Map::new();
@@ -655,44 +783,45 @@ async fn ping_batch(targets: Vec<crate::settings::VpnSubNode>) -> Map<String,Val
     results
 }
 
-// No additional connectivity probe: the two service requests already exercise the tunnel.
-async fn probe_ai_batch(app: &App, targets: Vec<crate::settings::VpnSubNode>) -> Map<String,Value> {
-    let provider = crate::vpn::vpn_provider(&app.plugins).ok();
-    let auth = app.store.with(AiProbeAuth::from_settings);
-    let mut set = tokio::task::JoinSet::new();
-    for node in targets {
-        let prov = provider.clone();
-        let auth = auth.clone();
-        set.spawn(async move {
-            let services = probe_node_ai(prov,&node,&auth).await;
-            (node.id, json!({"services":services}))
-        });
-    }
-    let mut results = Map::new();
-    while let Some(joined) = set.join_next().await {
-        if let Ok((id,res)) = joined { results.insert(id,res); }
-    }
-    results
-}
-
-// Due-time scan runs without a browser. One bounded batch at a time; no
-// competing manual scans, and do not start a batch during a voice conversation.
+// The scheduler sleeps between single node/service attempts: <= 10 starts/hour.
+// Background uses one lease. Manual requests have a separate lane and cancel
+// the background request, rather than waiting on its network I/O.
 pub fn automatic_ai_checks(app: App) -> tokio::task::JoinHandle<()> {
+    let cache_app = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let now=crate::chatgpt_accounts::now();
+            if now >= 1_577_836_800 {
+                let a=cache_app.clone();
+                if !matches!(tokio::task::spawn_blocking(move || a.vpn_ai_cache.flush(now as u64)).await, Ok(Ok(_))) {
+                    log::warn!("VPN AI: не удалось сохранить компактный кеш проверок");
+                }
+            }
+        }
+    });
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(60)).await;
         loop {
             let now = crate::chatgpt_accounts::now();
             if now >= 1_577_836_800 && !app.engine.actively_talking()
-                && crate::vpn::vpn_provider(&app.plugins).is_ok() {
-                if let Ok(_guard) = app.vpn_ai_scan.try_lock() {
-                    let due = app.store.with(|s| app.vpn_ai_cache.due(s,now as u64));
-                    if let Some((id,nodes,fingerprint)) = due {
-                        let results = probe_ai_batch(&app,nodes).await;
+                && crate::vpn::vpn_provider(&app.plugins).is_ok() && app.vpn_ai_scan.try_lock().is_ok() {
+                let mut cancel=AiCancel::Background(app.vpn_ai_background_cancel.subscribe());
+                let due = app.store.with(|s| {
+                    let auth=probe_auth(&app,s);
+                    app.vpn_ai_cache.due(s,now as u64,&auth.configured())
+                });
+                if let Some((id,node,fingerprint,service))=due {
+                    if app.vpn_ai_scan.try_lock().is_ok() && app.store.with(|s| s.vpn_ai_auto) {
+                        let services=probe_node_ai(&app,&node,&[service],&mut cancel).await;
+                        let results=Map::from_iter([(node.id,json!({"services":services}))]);
                         save_ai_results(&app,&id,&results,fingerprint);
+                        tokio::time::sleep(Duration::from_secs(360)).await;
+                        continue;
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(20)).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     })
 }
@@ -724,13 +853,23 @@ pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, b
             n
         })
         .collect();
-    // Keep scans bounded and serialize manual and automatic requests.
-    if check_services && targets.len() > 2 {
-        return bad("Проверяйте AI-сервисы не более чем на двух узлах за запрос");
+    if check_services && targets.len() > 1 {
+        return bad("Проверяйте AI-сервисы на одном узле за запрос");
     }
     let results = if check_services {
-        let _guard = app.vpn_ai_scan.lock().await;
-        let mut results = probe_ai_batch(&app,targets).await;
+        let Ok(_guard) = app.vpn_ai_scan.try_lock() else {
+            return super::reply(StatusCode::CONFLICT,json!({"error":"Ручная проверка уже выполняется"}));
+        };
+        let Some(id_scan)=scan_id(&input) else { return bad("Нужен ID проверки") };
+        let mut cancel=AiCancel::Manual{id:id_scan.to_string(),rx:app.vpn_ai_cancel.subscribe()};
+        if cancel.cancelled() { return super::reply(StatusCode::OK,json!({"ok":true,"results":{}})); }
+        app.vpn_ai_background_cancel.send_modify(|n| *n = n.wrapping_add(1));
+        let configured=app.store.with(|s| probe_auth(&app,s).configured());
+        let mut results=Map::new();
+        for node in targets {
+            let services=probe_node_ai(&app,&node,&configured,&mut cancel).await;
+            if !services.is_empty() { results.insert(node.id,json!({"services":services})); }
+        }
         save_ai_results(&app,&id,&results,fingerprint);
         let cached = app.store.with(|s| app.vpn_ai_cache.view(s));
         for (node_id,result) in results.iter_mut() {
@@ -738,9 +877,9 @@ pub async fn ping_subscription(State(app): State<App>, Path(id): Path<String>, b
         }
         results
     } else {
-        // TCP ping never queues behind slow regional checks and never writes their cache.
         let _guard = app.vpn_ping_scan.lock().await;
-        ping_batch(targets).await
+        let tcp_only = input["tcp_only"].as_bool().unwrap_or(false);
+        ping_batch(targets,crate::vpn::vpn_provider(&app.plugins).ok(),tcp_only).await
     };
     super::reply(StatusCode::OK, json!({"ok": true, "results": Value::Object(results)}))
 }
@@ -962,6 +1101,61 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3),server).await.unwrap().unwrap();
         let missing = AiProbeAuth{gemini:None,chatgpt:None};
         assert_eq!(check_ai(&client,"gemini",&missing).await["status"],"auth_required");
+        assert_eq!(check_ai(&client,"chatgpt",&missing).await["status"],"auth_required");
+    }
+
+    #[test]
+    fn probe_auth_skips_missing_and_expired_credentials() {
+        let mut s=Settings::default();
+        assert!(AiProbeAuth::from_settings(&s).configured().is_empty());
+        s.chatgpt=json!({"access":"test-access","account":"test-account","expires":0});
+        s.gemini_key="test-key".into();
+        assert_eq!(AiProbeAuth::from_settings(&s).configured(),vec!["gemini"]);
+        s.chatgpt["expires"]=(crate::chatgpt_accounts::now()+3600).into();
+        assert_eq!(AiProbeAuth::from_settings(&s).configured(),vec!["gemini","chatgpt"]);
+        s.chatgpt["account"]=json!("");
+        assert_eq!(AiProbeAuth::from_settings(&s).configured(),vec!["gemini"]);
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_scoped_and_can_precede_request() {
+        let (tx,rx)=tokio::sync::watch::channel(VecDeque::from(["old".to_string()]));
+        let mut old=AiCancel::Manual{id:"old".into(),rx:rx.clone()};
+        assert!(old.cancelled());
+        old.wait().await;
+        let mut active=AiCancel::Manual{id:"active".into(),rx};
+        assert!(!active.cancelled());
+        tx.send_modify(|ids| ids.push_back("other".into()));
+        assert!(tokio::time::timeout(Duration::from_millis(10),active.wait()).await.is_err());
+        tx.send_modify(|ids| ids.push_back("active".into()));
+        tokio::time::timeout(Duration::from_secs(1),active.wait()).await.unwrap();
+        assert!(active.cancelled());
+        let (tx,rx)=tokio::sync::watch::channel(0u64);
+        let mut bg=AiCancel::Background(rx);
+        tx.send_modify(|n|*n+=1);
+        assert!(bg.cancelled());
+        bg.wait().await;
+    }
+
+    #[test]
+    fn credential_pause_is_scoped_to_the_credential_and_service() {
+        let pause=AuthPause::default();
+        let a=[1;32]; let b=[2;32];
+        pause.observe("gemini",a,"region_blocked");
+        assert!(!pause.blocked("gemini",a));
+        pause.observe("gemini",a,"auth_error");
+        assert!(pause.blocked("gemini",a));
+        assert!(!pause.blocked("gemini",b));
+        assert!(!pause.blocked("chatgpt",a));
+    }
+
+    #[test]
+    fn probe_rpc_errors_are_distinguished_without_returning_secrets() {
+        assert_eq!(probe_error_status("модуль VPN остановлен"),"plugin_stopped");
+        assert_eq!(probe_error_status("проверка узлов уже выполняется"),"probe_busy");
+        assert_eq!(probe_error_status("invalid secret link"),"invalid_config");
+        assert_eq!(probe_error_status("timeout"),"probe_timeout");
+        assert_eq!(probe_error_status("internal secret"),"probe_unavailable");
     }
 
     #[test]

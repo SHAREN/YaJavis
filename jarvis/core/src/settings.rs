@@ -480,6 +480,9 @@ pub struct Settings {
     pub vpn: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub vpn_subscriptions: Vec<VpnSubscription>,
+    /// Explicit opt-in; credential-bearing region checks are never enabled by migration.
+    pub vpn_ai_auto: bool,
+    pub vpn_ai_period_hours: u64,
 
     #[serde(deserialize_with = "nd")]
     pub profiles: Vec<Profile>,
@@ -590,6 +593,8 @@ impl Default for Settings {
             proxy_yandex: false,
             vpn: BTreeMap::new(),
             vpn_subscriptions: vec![],
+            vpn_ai_auto: false,
+            vpn_ai_period_hours: 24,
             profiles: vec![Profile {
                 id: "p1".into(),
                 name: "Джарвис".into(),
@@ -819,6 +824,7 @@ impl Settings {
     }
 
     pub fn normalize(&mut self) {
+        self.vpn_ai_period_hours = self.vpn_ai_period_hours.clamp(4, 168);
         if !matches!(self.standalone_wake.as_str(), "jarvis" | "alice" | "both") {
             self.standalone_wake = default_standalone_wake();
         }

@@ -512,13 +512,16 @@ async fn isolated_probe_routes_do_not_switch_active_tunnel() {
     assert_ne!(first["route"]["socks"], second["route"]["socks"]);
     assert!(vpn.probe_open(json!({"link":test_link})).await.is_err());
     assert_eq!(vpn.request(json!({"link":active_link})).await.unwrap()["socks"], active["socks"]);
-    vpn.probe_close(json!({"id":first["id"]})).unwrap();
+    vpn.probe_close(json!({"id":first["id"]})).await.unwrap();
+    assert!(TcpStream::connect(first["route"]["socks"].as_str().unwrap()).await.is_err());
     // Closing a probe does not stop the original listener.
     assert!(TcpStream::connect(active["socks"].as_str().unwrap()).await.is_ok());
     let third = vpn.probe_open(json!({"link":test_link})).await.unwrap();
-    vpn.probe_close(json!({"id":second["id"]})).unwrap();
-    vpn.probe_close(json!({"id":third["id"]})).unwrap();
+    vpn.probe_close(json!({"id":second["id"]})).await.unwrap();
+    assert!(TcpStream::connect(second["route"]["socks"].as_str().unwrap()).await.is_err());
     vpn.stop().await;
+    assert!(TcpStream::connect(third["route"]["socks"].as_str().unwrap()).await.is_err());
+    assert!(TcpStream::connect(active["socks"].as_str().unwrap()).await.is_err());
     assert!(vpn.probe_open(json!({"link":test_link})).await.is_err());
 }
 

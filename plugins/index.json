@@ -84,7 +84,7 @@
       "kind": "rust",
       "category": "system",
       "name": "VPN",
-      "version": "0.3.8",
+      "version": "0.3.9",
       "icon": "shield",
       "description": "Подключение по ссылке VLESS или через прокси SOCKS5 / HTTP / HTTPS для выбранных сервисов.",
       "min_core": "0.10.0"

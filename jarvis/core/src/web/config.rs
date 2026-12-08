@@ -47,6 +47,8 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "voice_error_alice",
         "wake_check",
         "vpn",
+        "vpn_ai_auto",
+        "vpn_ai_period_hours",
         "wake_sensitivity",
         "mic_boost_db",
         "mic_gain_db",
@@ -154,6 +156,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     if !["jarvis", "alice", "both"].contains(&next.standalone_wake.as_str()) {
         return Err(invalid("standalone_wake должен быть jarvis, alice или both"));
     }
+    if !(4..=168).contains(&next.vpn_ai_period_hours) {
+        return Err(invalid("Интервал проверок AI — от 4 до 168 часов"));
+    }
     next.wake_sensitivity = next.wake_sensitivity.clamp(1, 10);
     next.mic_boost_db = next.mic_boost_db.clamp(0, 18);
     next.mic_gain_db = next.mic_gain_db.clamp(0, 30);
@@ -196,6 +201,9 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
         return bad(e.to_string());
     }
     let s = app.store.get();
+    if !s.vpn_ai_auto && v.get("vpn_ai_auto").is_some() {
+        app.vpn_ai_background_cancel.send_modify(|n| *n = n.wrapping_add(1));
+    }
     crate::jlog::set_timezone(&s.timezone);
     app.engine.leds.configure(&s.led_for());
     if v.get("night").is_some() {
@@ -427,6 +435,22 @@ pub async fn delete_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vpn_region_monitor_requires_opt_in_and_valid_interval() {
+        let mut s = Settings::default();
+        assert!(!s.vpn_ai_auto);
+        assert_eq!(s.vpn_ai_period_hours, 24);
+        patch_settings(&mut s, &json!({"vpn_ai_period_hours": 4})).unwrap();
+        assert!(!s.vpn_ai_auto);
+        assert!(patch_settings(&mut s, &json!({"vpn_ai_auto":true,"vpn_ai_period_hours":1})).is_err());
+        assert!(!s.vpn_ai_auto);
+        patch_settings(&mut s, &json!({"vpn_ai_auto":true,"vpn_ai_period_hours":168})).unwrap();
+        assert!(s.vpn_ai_auto);
+        assert_eq!(s.vpn_ai_period_hours, 168);
+        patch_settings(&mut s, &json!({"vpn_ai_auto":false})).unwrap();
+        assert!(!s.vpn_ai_auto);
+    }
+
     #[test]
     fn patch_preserves_secrets_and_other_switches() {
         let mut s = Settings::default();

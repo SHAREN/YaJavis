@@ -230,6 +230,15 @@ impl GeminiPool {
         kq.models.get(model).filter(|c| c.active_at(now))
     }
 
+    /// Read-only selection for the optional regional metadata probe.
+    /// A globally rejected key must not be sent through other exit nodes.
+    pub(crate) fn probe_key(&self, keys: &[String], active: &str, now: i64) -> Option<String> {
+        let data = self.data.lock().unwrap();
+        effective_keys(keys, active).into_iter().find(|key| {
+            data.keys.get(&key_id(key)).and_then(|q| q.key_error.as_ref()).is_none_or(|err| !err.active_at(now))
+        })
+    }
+
     /// Порядок попыток: сначала все свободные ключи на 1-й отмеченной модели (начиная с активного),
     /// затем (если отмечено несколько моделей) все свободные ключи на 2-й модели и т.д.
     pub fn candidates(
