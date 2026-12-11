@@ -2,12 +2,13 @@
   import { icon } from "#helpers/core.js";
   import VpnSwitch from "./VpnSwitch.svelte";
 
-  let { service, state, action, keydown } = $props();
+  let { service, state: snapshot, action, keydown } = $props();
   let id = $derived(service.id);
-  let gemini = $derived(state.gemini_keys || []);
-  let pool = $derived(state.gemini_pool || null);
-  let eleven = $derived(state.eleven_keys || []);
+  let gemini = $derived(snapshot.gemini_keys || []);
+  let pool = $derived(snapshot.gemini_pool || null);
+  let eleven = $derived(snapshot.eleven_keys || []);
   let append = $derived(service.on && ["gemini", "elevenlabs"].includes(id));
+  let keyDraft = $state("");
   const date = (seconds) => new Date(seconds * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
   const isBad = (status) => status === "invalid" || status === "quota_zero";
   const isRest = (status) => status === "minute" || status === "suspected" || status === "daily" || status === "partial";
@@ -97,8 +98,8 @@
 <div class="f">
   <label for={"k-" + id}>{id === "yandex" ? "OAuth-токен Яндекс ID" : append ? "Ещё ключ — в запас" : service.on ? "Новый ключ" : "Ключ"}</label>
   <div class="row">
-    <input type="password" id={"k-" + id} placeholder={service.place} autocomplete="off" onkeydown={keydown}>
-    <button type="button" class="btn primary" data-key={id} onclick={action}>{append ? "Добавить" : service.on ? "Заменить" : "Сохранить"}</button>
+    <input type="password" id={"k-" + id} placeholder={service.place} autocomplete="off" bind:value={keyDraft} onkeydown={keydown}>
+    <button type="button" class="btn primary save" data-key={id} disabled={!keyDraft.trim()} onclick={action}>{append ? "Добавить" : service.on ? "Заменить" : "Сохранить"}</button>
   </div>
   <p class="err" role="alert" data-key-err></p>
 </div>
@@ -128,4 +129,4 @@
     </ol>
   </details>
 {/if}
-<VpnSwitch {id} {state} {action} />
+<VpnSwitch {id} state={snapshot} {action} />

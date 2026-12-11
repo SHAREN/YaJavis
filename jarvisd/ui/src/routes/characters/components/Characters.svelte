@@ -21,8 +21,15 @@
   let errorMessage = $state("");
   let dialog = $state();
   let nameInput = $state();
+  let editorOpen = $state(false);
   let disposed = false;
   let used = $derived(editing && profiles.some((profile) => profile.prompt === editing.id));
+  let changed = $derived(name.trim() !== (editing?.name || "").trim() || text.trim() !== (editing?.text || "").trim());
+  let canSave = $derived(!busy && changed && Boolean(name.trim()) && Boolean(text.trim()));
+
+  $effect(() => {
+    if (editorOpen) setDirty(changed);
+  });
 
   onMount(() => {
     const editor = dialog;
@@ -44,11 +51,13 @@
     text = character?.text || "";
     errorMessage = "";
     dialog.showModal();
+    editorOpen = true;
     nameInput.focus();
   }
 
   function closeEditor() {
     dialog.close();
+    editorOpen = false;
     setDirty(false);
   }
 
@@ -57,15 +66,10 @@
     if (!busy) closeEditor();
   }
 
-  function markDirty() {
-    setDirty(true);
-  }
-
   function applyPreset(presetName, presetText) {
     if (text.trim() && !confirm("Заменить текст образцом?")) return;
     text = presetText;
     if (!name.trim()) name = presetName;
-    markDirty();
   }
 
   async function changeCharacter(write, message) {
@@ -91,6 +95,7 @@
 
   function save(event) {
     event.preventDefault();
+    if (!canSave) return;
     const character = { id: editing?.id || "", name: name.trim(), text: text.trim() };
     void changeCharacter(() => api("PUT", "/api/prompt", character), "Характер сохранён");
   }
@@ -147,7 +152,7 @@
     </div>
     <div class="f">
       <label for="character-name">Название</label>
-      <input id="character-name" bind:this={nameInput} bind:value={name} oninput={markDirty} disabled={busy}
+      <input id="character-name" bind:this={nameInput} bind:value={name} disabled={busy}
         type="text" maxlength="40" placeholder="Например, Дворецкий" autocomplete="off">
     </div>
     <div class="f" role="group" aria-labelledby="character-presets">
@@ -164,7 +169,7 @@
         <label class="lbl" for="character-text">Как он говорит</label>
         <span class="meta" id="character-count">{text.length} симв.</span>
       </div>
-      <textarea class="big" id="character-text" bind:value={text} oninput={markDirty} disabled={busy}
+      <textarea class="big" id="character-text" bind:value={text} disabled={busy}
         aria-describedby="character-count"
         placeholder="Ты — Джарвис… Опишите манеру: тон, обращение, длину ответов, любимые словечки"></textarea>
     </div>
@@ -173,7 +178,7 @@
       <p class="err" role="alert">{errorMessage}</p>
     {/if}
     <div class="row">
-      <button class="btn primary" type="submit" disabled={busy}>Сохранить</button>
+      <button class="btn primary save" type="submit" disabled={!canSave}>Сохранить</button>
       <button class="btn ghost" type="button" onclick={closeEditor} disabled={busy}>Отмена</button>
       {#if editing && !used}
         <span class="spacer"></span>

@@ -82,7 +82,7 @@
     <form class={styles.name} onsubmit={rename}>
       <label for="bt-name">Имя в Bluetooth</label>
       <input id="bt-name" type="text" maxlength="32" autocomplete="off" bind:value={name} oninput={() => { nameTouched = true; }}>
-      <button class="btn" type="submit" disabled={busy || !name.trim() || name.trim() === current}>Сохранить</button>
+      <button class="btn primary save" type="submit" disabled={busy || !name.trim() || name.trim() === current}>Сохранить</button>
     </form>
     <div class={styles.actions}>
       <button class="btn primary" type="button" disabled={busy} onclick={() => act("pair")}>

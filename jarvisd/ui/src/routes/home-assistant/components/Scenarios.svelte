@@ -463,7 +463,7 @@
       <span class="muted">
         {pickedCount > 0 ? `Выбрано ${pickedCount} ${plural(pickedCount, "устройство", "устройства", "устройств")}` : "Отметьте хотя бы одно устройство"}
       </span>
-      <button type="submit" class="btn primary" disabled={sceneBusy || !sceneName.trim() || pickedCount === 0}>
+      <button type="submit" class="btn primary save" disabled={sceneBusy || !sceneName.trim() || pickedCount === 0}>
         {sceneBusy ? "Сохраняю…" : "Сохранить сцену"}
       </button>
     </div>

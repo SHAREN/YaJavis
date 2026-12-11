@@ -23,6 +23,7 @@
   let shown = $state({});
   let toggling = $state(false);
   let installing = $state(false);
+  let saving = $state(false);
 
   function initialValue(field) {
     const value = installed?.values?.[field.key];
@@ -47,21 +48,35 @@
     finally { toggling = false; }
   }
 
-  function save(event) {
-    const values = Object.fromEntries(fields.map(({ key, type }) => {
-      const value = draft[key];
-      if (type === "number") return [key, value === "" || value == null ? null : Number(value)];
-      if (type === "password") return [key, typeof value === "string" ? value.trim() : value];
-      return [key, value];
-    }));
-    return saveConnectionPlugin(installed.id, values, event.currentTarget, () => {
-      for (const { key, type } of fields) {
-        if (type === "password") {
-          if ((draft[key] ?? "").trim() === values[key]) draft[key] = "";
-          shown[key] = false;
+  function settingValue(type, value) {
+    if (type === "number") return value === "" || value == null ? null : Number(value);
+    if (type === "password") return (value ?? "").trim();
+    return value;
+  }
+
+  let changes = $derived(Object.fromEntries(fields.flatMap((field) => {
+    const { key, type } = field;
+    if (!Object.hasOwn(draft, key)) return [];
+    const value = settingValue(type, draft[key]);
+    return Object.is(value, settingValue(type, initialValue(field))) ? [] : [[key, value]];
+  })));
+
+  async function save() {
+    if (saving || !Object.keys(changes).length) return;
+    const values = changes;
+    saving = true;
+    try {
+      await saveConnectionPlugin(installed.id, values, null, () => {
+        for (const { key, type } of fields) {
+          if (type === "password" && Object.hasOwn(values, key)) {
+            if (settingValue(type, draft[key]) === values[key]) draft[key] = "";
+            shown[key] = false;
+          }
         }
-      }
-    });
+      });
+    } finally {
+      saving = false;
+    }
   }
 
   async function install() {
@@ -132,7 +147,8 @@
         {/if}
       {/each}
     </div>
-    <div class="row"><span class="spacer"></span><button class="btn primary" type="button" data-pl-save={installed.id} onclick={save}>Сохранить</button></div>
+    <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
+      data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
   {/if}
   {#if services.length}
     <div class="cx-links">

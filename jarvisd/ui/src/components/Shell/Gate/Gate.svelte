@@ -42,7 +42,7 @@
       placeholder="Пароль" required bind:this={input} bind:value={password}>
     <input id="gate-pass2" type="password" autocomplete="new-password" placeholder="Пароль ещё раз"
       class:hidden={!setup} bind:value={confirmation}>
-    <button class="btn primary" id="gate-btn" type="submit" disabled={pending}>{setup ? "Сохранить пароль" : "Войти"}</button>
+    <button class="btn primary" class:save={setup} id="gate-btn" type="submit" disabled={pending || (setup && (!password || !confirmation))}>{setup ? "Сохранить пароль" : "Войти"}</button>
     <p id="gate-err" class="err">{error}</p>
     <details id="gate-forgot" class="gate-forgot" class:hidden={setup}>
       <summary>Забыли пароль?</summary>

@@ -18,12 +18,14 @@
   const controller = new AbortController();
   const { signal } = controller;
   let profile = $state({ ...initial, led: { ...initial.led } });
-  let dirty = $state(false);
+  let savedPayload = $state(null);
   let working = $state("");
   let revision = 0;
   let basics = $state();
   let brain = $state();
   let voice = $state();
+  let draftPayload = $derived(brain ? JSON.stringify(profilePayload(profile, brain.getValues())) : null);
+  let dirty = $derived(savedPayload !== null && draftPayload !== savedPayload);
   let ttsProvider = $derived(profile.engine === "classic" ? profile.tts_engine : profile.engine === "eleven_realtime" ? "elevenlabs" : profile.engine);
   let engineReady = $derived(engines.some(({ id }) => id === profile.engine));
 
@@ -37,20 +39,25 @@
     if (section) untrack(() => section.configure(engine, provider, ready, engines.length > 0));
   });
 
+  $effect(() => {
+    if (savedPayload === null && draftPayload !== null) savedPayload = draftPayload;
+    setDirty(dirty);
+  });
+
   function mark() {
     revision++;
-    dirty = true;
-    setDirty(true);
   }
 
   function clearDirty() {
-    dirty = false;
+    savedPayload = draftPayload;
     setDirty(false);
   }
 
   function edit(changes, edited = true) {
+    const wasClean = !dirty;
     Object.assign(profile, changes);
     if (edited) mark();
+    else if (wasClean && savedPayload !== null) clearDirty();
   }
 
   function editLighting(changes) {
@@ -77,10 +84,15 @@
   }
 
   function save() {
+    if (!brain || (!isNew && !dirty)) return;
     return run("save", async () => {
-      const payload = profilePayload($state.snapshot(profile), brain.getValues());
+      const submitted = draftPayload;
+      const payload = JSON.parse(submitted);
+      const needsElevenVoice = profile.engine === "eleven_realtime" || (profile.engine === "classic" && profile.tts_engine === "elevenlabs");
+      if (needsElevenVoice && !payload.tts_voice) throw new Error("Выберите голос ElevenLabs");
       const savedRevision = revision;
       const { id } = await api("PUT", "/api/profile", payload, { signal });
+      if (!signal.aborted) savedPayload = submitted;
       await reload();
       if (signal.aborted) return;
       toast("Сохранено");
@@ -147,7 +159,7 @@
   globalStyle={S.settings.led?.style || "builtin"} onedit={editLighting} />
 
 <div class="savebar">
-  <button class="btn primary" type="button" id="p-save" disabled={Boolean(working)} onclick={save}>{isNew ? "Создать" : "Сохранить"}</button>
+  <button class="btn primary save" type="button" id="p-save" disabled={Boolean(working) || !brain || (!isNew && !dirty)} onclick={save}>{isNew ? "Создать" : "Сохранить"}</button>
   {#if !isNew && !active}
     <button class="btn" type="button" id="p-activate" disabled={Boolean(working)} onclick={activate}
       data-tip="Этот ассистент будет выбран активным по умолчанию">Сделать активным</button>

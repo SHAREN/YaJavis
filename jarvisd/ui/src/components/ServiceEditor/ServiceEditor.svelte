@@ -14,6 +14,7 @@
   let body = $state();
   let homeAssistant = $state();
   let network = $state.raw(null);
+  let vpnLink = $state("");
 
   function action(event) {
     return serviceAction(event.currentTarget, body, refresh);
@@ -53,10 +54,10 @@
     <VpnSubscriptions state={snapshot} {refresh} />
     <div class="f">
       <label for="vless">Ссылка VPN или прокси вручную</label>
-      <textarea id="vless" class="code" placeholder="vless://… · socks5://… · http://… · https://…" spellcheck="false" aria-label="Ссылка VPN или прокси"></textarea>
+      <textarea id="vless" class="code" placeholder="vless://… · socks5://… · http://… · https://…" spellcheck="false" aria-label="Ссылка VPN или прокси" bind:value={vpnLink}></textarea>
     </div>
     <div class="row">
-      <button type="button" class="btn primary" id="vless-save" onclick={action}>{vpn.set ? "Заменить ссылку" : "Сохранить ссылку"}</button>
+      <button type="button" class="btn primary save" id="vless-save" disabled={!vpnLink.trim()} onclick={action}>{vpn.set ? "Заменить ссылку" : "Сохранить ссылку"}</button>
       <span class="spacer"></span><button type="button" class="btn" data-net
         onclick={(event) => connNetTest(event.currentTarget, (result) => { network = result; })}>Проверить связь</button>
     </div>

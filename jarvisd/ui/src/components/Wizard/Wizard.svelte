@@ -604,8 +604,8 @@
                     <div class="row">
                       <button
                         type="button"
-                        class="btn primary"
-                        disabled={vpnManualBusy}
+                        class="btn primary save"
+                        disabled={vpnManualBusy || !vpnManualLink.trim()}
                         onclick={saveManualVpnLink}
                       >
                         {vpnManualBusy ? "Сохраняю…" : "Сохранить ссылку"}

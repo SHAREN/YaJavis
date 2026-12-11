@@ -637,6 +637,7 @@ h2 { font-size: 17px; line-height: 22px; font-weight: 800; }
 .btn:active { transform: scale(.96); }
 .btn.primary { background: var(--acc); border-color: var(--acc); color: var(--on-acc); font-weight: 700; box-shadow: 0 6px 18px -8px color-mix(in srgb, var(--acc) 80%, transparent); }
 .btn.primary:hover { background: var(--acc); border-color: var(--acc); filter: brightness(1.08); }
+.btn.primary.save:disabled { background: var(--raise); border-color: var(--line); color: var(--fg2); opacity: 1; box-shadow: none; filter: none; }
 .btn.ghost { color: var(--ink2); }
 .btn.ghost:hover { background: var(--raise); border-color: transparent; }
 .btn.danger, .btn.ghost.danger { color: var(--bad); }

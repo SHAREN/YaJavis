@@ -231,14 +231,8 @@
     };
   }
 
-  function openEdit(alarm) {
-    if (editingId === alarm.id) {
-      editingId = "";
-      return;
-    }
-    creating = false;
-    editingId = alarm.id;
-    editForm = {
+  function alarmForm(alarm) {
+    return {
       time: alarm.time || "07:30",
       label: alarm.label || "",
       repeat_days: Array.isArray(alarm.repeat_days) ? [...alarm.repeat_days] : [],
@@ -248,6 +242,34 @@
       sound_mode: initialSoundMode(alarm),
       stream_url: alarm.stream_url || "",
     };
+  }
+
+  function openEdit(alarm) {
+    if (editingId === alarm.id) {
+      editingId = "";
+      return;
+    }
+    creating = false;
+    editingId = alarm.id;
+    editForm = alarmForm(alarm);
+  }
+
+  function alarmChanges(form) {
+    return {
+      time: form.time,
+      label: form.label.trim(),
+      repeat_days: form.repeat_days,
+      dismiss_mode: form.dismiss_mode,
+      fade_in_s: form.fade_in_s,
+      volume: normalizeVolume(form.volume),
+      stream_url: form.sound_mode === "link" ? form.stream_url.trim() : "",
+    };
+  }
+
+  function canSaveEdit(alarm) {
+    return !busy && Boolean(editForm.time) && (editForm.sound_mode !== "link" || Boolean(editForm.stream_url.trim()))
+      && ((editForm.sound_mode === "default" && alarm.sound?.custom)
+        || JSON.stringify(alarmChanges(editForm)) !== JSON.stringify(alarmChanges(alarmForm(alarm))));
   }
 
   async function submitCreate(event) {
@@ -294,26 +316,10 @@
   }
 
   async function saveEdit(alarm) {
-    if (busy) return;
-    if (!editForm.time) {
-      toast("Укажите время будильника", true);
-      return;
-    }
-    if (editForm.sound_mode === "link" && !editForm.stream_url.trim()) {
-      toast("Укажите ссылку на YouTube или Яндекс Музыку", true);
-      return;
-    }
+    if (!canSaveEdit(alarm)) return;
     busy = true;
     try {
-      const res = await api("PUT", "/api/timers/" + encodeURIComponent(alarm.id), {
-        time: editForm.time,
-        label: editForm.label.trim(),
-        repeat_days: editForm.repeat_days,
-        dismiss_mode: editForm.dismiss_mode,
-        fade_in_s: editForm.fade_in_s,
-        volume: normalizeVolume(editForm.volume),
-        stream_url: editForm.sound_mode === "link" ? editForm.stream_url.trim() : "",
-      }, { signal });
+      const res = await api("PUT", "/api/timers/" + encodeURIComponent(alarm.id), alarmChanges(editForm), { signal });
       if (editForm.sound_mode === "default" && alarm.sound?.custom) {
         await api("DELETE", "/api/timers/" + encodeURIComponent(alarm.id) + "/sound", undefined, { signal });
         await fetchTimers(true);
@@ -984,7 +990,7 @@
                 </div>
 
                 <div class="row">
-                  <button type="button" class="btn primary" disabled={busy} onclick={() => void saveEdit(alarm)}>
+                  <button type="button" class="btn primary save" disabled={!canSaveEdit(alarm)} onclick={() => void saveEdit(alarm)}>
                     {busy ? "Сохраняю…" : "Сохранить"}
                   </button>
                   <button type="button" class="btn ghost" disabled={busy} onclick={() => { editingId = ""; }}>Закрыть</button>
@@ -1054,7 +1060,9 @@
           </p>
         {/if}
         <div class="row">
-          <button type="button" class="btn sm primary" disabled={busy} onclick={() => void saveDefaultStream()}>
+          <button type="button" class="btn sm primary save"
+            disabled={busy || !defaultStreamUrl.trim() || defaultStreamUrl.trim() === effectiveDefaultSound.stream_url}
+            onclick={() => void saveDefaultStream()}>
             Сохранить ссылку
           </button>
           <button type="button" class="btn sm ghost" disabled={busy}

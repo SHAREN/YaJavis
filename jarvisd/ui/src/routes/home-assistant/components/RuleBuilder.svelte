@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { api, toast, upload } from "#helpers/core.js";
   import {
     ACTION_DEVICE_DOMAINS,
@@ -742,8 +742,21 @@
   );
 
   let finalName = $derived((name.trim() || suggestedName).trim());
+
+  function editableRule() {
+    return JSON.stringify({
+      name: finalName, description, mode, trigger: previewTriggerObj(),
+      weekdays: [...weekdays].sort(),
+      timeWindow: useTimeWindow ? [afterTime, beforeTime] : null,
+      deviceConditions: deviceConditions.map(({ entity_id, state }) => ({ entity_id, state: state.trim() })),
+      steps: steps.map(({ uid, ...step }) => step.kind === "say" ? { ...step, text: step.text.trim() } : step),
+    });
+  }
+
+  const savedRule = untrack(editableRule);
   let canSave = $derived(Boolean(finalName) && canTrigger && validSteps && !busy
-    && deviceConditions.every(c => c.entity_id && c.state.trim()));
+    && deviceConditions.every(c => c.entity_id && c.state.trim())
+    && (!init.id || editableRule() !== savedRule));
 
   async function save(ev) {
     ev.preventDefault();
@@ -1740,7 +1753,7 @@
       </div>
       <div class="save-btns">
         <button type="button" class="btn ghost" onclick={onclose} disabled={busy}>Отмена</button>
-        <button type="submit" class="btn primary" disabled={!canSave}>
+        <button type="submit" class="btn primary save" disabled={!canSave}>
           {busy ? "Сохраняю…" : init.id ? "Сохранить изменения" : "Сохранить сценарий"}
         </button>
       </div>

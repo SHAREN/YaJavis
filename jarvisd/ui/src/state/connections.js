@@ -391,6 +391,21 @@ export async function uploadConnectionPlugin(file) {
 
 export async function serviceAction(t, root, redraw) {
   const field = (selector) => root.querySelector(selector);
+  async function saveInput(button, input, write, message) {
+    input.disabled = true;
+    try {
+      await act(button, async () => {
+        await write();
+        input.value = "";
+        input.dispatchEvent(new Event("input"));
+        await redraw();
+      }, message);
+    } finally {
+      input.disabled = false;
+      button.disabled = !input.value.trim();
+    }
+  }
+
   if (t.matches("input[data-vpn]")) {
     const svc = t.dataset.vpn, on = t.checked;
     try { await api("PUT", "/api/settings", { vpn: { [svc]: on } }); delete CONN.net[svc]; await redraw(); toast(`${VPN_NAMES.find(([id]) => id === svc)?.[1] || svc}: ${on ? "через VPN" : "напрямую"}`); }
@@ -443,12 +458,10 @@ export async function serviceAction(t, root, redraw) {
     if (errEl) errEl.textContent = "";
     const val = input.value.trim();
     if (!val) return toast("Сначала вставьте ключ в поле", true);
-    return act(b, async () => {
+    return saveInput(b, input, async () => {
       try {
         await api("PUT", "/api/keys", { [b.dataset.key]: val });
-        input.value = "";
         delete CONN.net[b.dataset.key];
-        await redraw();
       } catch (err) {
         if (errEl) errEl.textContent = err.message;
         throw err;
@@ -484,7 +497,7 @@ export async function serviceAction(t, root, redraw) {
       const input = field("#yt-cookies");
       const txt = input.value.trim();
       if (!txt) return toast("Сначала вставьте текст файла cookies.txt", true);
-      return act(btn, async () => { await api("PUT", "/api/youtube", { cookies: txt }); input.value = ""; await redraw(); }, "YouTube принял вход");
+      return saveInput(btn, input, () => api("PUT", "/api/youtube", { cookies: txt }), "YouTube принял вход");
     }
     case "yt-clear": if (confirm("Убрать вход в YouTube с колонки?")) act(btn, async () => { await api("DELETE", "/api/youtube"); await redraw(); }); return;
     case "ym-save": {
@@ -531,7 +544,9 @@ export async function serviceAction(t, root, redraw) {
     } return;
     case "vless-save": {
       const input = field("#vless");
-      return act(btn, async () => { await api("PUT", "/api/vless", { link: input.value }); input.value = ""; await redraw(); }, "Ссылка сохранена — проверьте связь");
+      const link = input.value.trim();
+      if (!link) return;
+      return saveInput(btn, input, () => api("PUT", "/api/vless", { link }), "Ссылка сохранена — проверьте связь");
     }
     case "vless-clear": if (confirm("Убрать VPN? Колонка пойдёт в интернет напрямую.")) act(btn, async () => { await api("PUT", "/api/vless", { link: "" }); await redraw(); }); return;
   }

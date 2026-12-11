@@ -58,7 +58,7 @@
   }
 
   function edit(kind, text, key) {
-    editor = { kind, key };
+    editor = { kind, key, original: text };
     draft = text;
   }
 
@@ -94,6 +94,7 @@
 
   function saveFact(event, index) {
     event.preventDefault();
+    if (busy || draft.trim() === editor.original.trim()) return;
     const next = facts.slice();
     if (draft.trim()) next[index] = draft;
     else next.splice(index, 1);
@@ -102,11 +103,13 @@
 
   function saveSummary(event) {
     event.preventDefault();
+    if (busy || draft === editor.original) return;
     save("/api/memory", { summary: draft }, "Конспект сохранён");
   }
 
   function saveMonth(event, month) {
     event.preventDefault();
+    if (busy || draft.trim() === editor.original.trim()) return;
     if (!draft.trim()) return toast("Пустой месяц — удалите его кнопкой с корзиной", true);
     save("/api/memory/month", { month, text: draft.trim() }, "Летопись сохранена");
   }
@@ -212,7 +215,8 @@
   <div class="row">
     <span class="spacer"></span>
     <button class={["btn ghost", { sm: small }]} type="button" disabled={busy} onclick={cancelEdit}>Отмена</button>
-    <button class={["btn primary", { sm: small }]} type="submit" disabled={busy}>Сохранить</button>
+    <button class={["btn primary save", { sm: small }]} type="submit"
+      disabled={busy || (small ? !draft.trim() || draft.trim() === editor.original.trim() : draft === editor.original)}>Сохранить</button>
   </div>
 {/snippet}
 
@@ -251,7 +255,7 @@
               {#if editor?.kind === "fact" && editor.key === index}
                 <form class={[styles.fact, styles.editFact]} onsubmit={(event) => saveFact(event, index)}>
                   <input type="text" aria-label="Факт" bind:value={draft} use:focus disabled={busy}>
-                  <button class="btn sm primary" type="submit" disabled={busy}>Сохранить</button>
+                  <button class="btn sm primary save" type="submit" disabled={busy || draft.trim() === editor.original.trim()}>Сохранить</button>
                   <button class="btn sm ghost" type="button" onclick={cancelEdit} disabled={busy}>Отмена</button>
                 </form>
               {:else}

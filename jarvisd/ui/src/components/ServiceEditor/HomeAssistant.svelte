@@ -1,7 +1,6 @@
 <script>
   import { onMount, untrack } from "svelte";
   import { act, api, toast } from "#helpers/core.js";
-  import { S } from "#state/panelState.js";
 
   /** embedded — настройки внутри страницы «Умный дом»; иначе карточка в «Подключениях» ведёт на страницу. */
   let { state: snapshot, refresh, embedded = false, initialSection = "", onsaved = () => {} } = $props();
@@ -68,6 +67,7 @@
   let defaultPhraseVol = $state(6);
   let phrasesErr = $state("");
   let phraseBusy = $state({});
+  let savedPhrases = $state([]);
 
   onMount(() => {
     if (embedded) {
@@ -145,6 +145,7 @@
         chime: Boolean(p.chime),
         respect_night: p.respect_night !== false,
       }));
+      savedPhrases = phrases.map((phrase) => JSON.stringify(phraseValues(phrase)));
     } catch (e) {
       phrasesErr = e.message;
     }
@@ -170,23 +171,31 @@
     });
   }
 
+  function phraseValues(phrase) {
+    return {
+      id: phrase.id.trim().toLowerCase(),
+      name: (phrase.name || "").trim(),
+      text: phrase.text.trim(),
+      profile_id: phrase.profile_id,
+      volume: phrase.currentVolume ? 0 : Number(phrase.volume) || defaultPhraseVol,
+      chime: Boolean(phrase.chime),
+      respect_night: Boolean(phrase.respect_night),
+    };
+  }
+
+  function canSavePhrase(phrase, index) {
+    return !phraseBusy[index] && Boolean(phrase.text.trim()) && JSON.stringify(phraseValues(phrase)) !== savedPhrases[index];
+  }
+
   async function savePhrase(index, generate = false, force = false) {
     const ph = phrases[index];
-    if (!ph) return;
+    if (!ph || (!generate && !canSavePhrase(ph, index))) return;
     phraseBusy = { ...phraseBusy, [index]: generate ? "gen" : "save" };
     phrasesErr = "";
     try {
-      const res = await api("POST", "/api/ha/phrases", {
-        id: ph.id,
-        name: ph.name,
-        text: ph.text,
-        profile_id: ph.profile_id,
-        volume: ph.currentVolume ? 0 : Number(ph.volume) || defaultPhraseVol,
-        chime: Boolean(ph.chime),
-        respect_night: Boolean(ph.respect_night),
-        generate,
-        force,
-      });
+      const values = phraseValues(ph);
+      const res = await api("POST", "/api/ha/phrases", { ...values, generate, force });
+      savedPhrases[index] = JSON.stringify(values);
       await loadPhrases();
       toast(
         generate
@@ -269,9 +278,24 @@
   }
 
   let saveMessage = $state("");
-  function payload() {
+  let saving = $state(false);
+  let savedConfig = $state.raw(null);
+  let stored = $derived(savedConfig || current);
+  let connectionChanged = $derived(Boolean(address.trim()) && (stored.configured || Boolean(token.trim()))
+    && (address.trim() !== (stored.url || "") || Boolean(token.trim()) || insecureTls !== Boolean(stored.insecure_tls)));
+  let roomsChanged = $derived.by(() => {
+    try {
+      return defaultVacuum !== (stored.default_vacuum || "")
+        || JSON.stringify(roomValues(rooms)) !== JSON.stringify(roomValues(copyRooms(stored.rooms)));
+    } catch {
+      return true;
+    }
+  });
+  let aliasesChanged = $derived(JSON.stringify(aliasValues(aliases)) !== JSON.stringify(aliasValues(copyAliases(stored.aliases))));
+
+  function roomValues(list) {
       const bindings = [];
-      for (const room of rooms) {
+      for (const room of list) {
         let parsedData = null;
         const rawData = (room.service_data_text || "").trim();
         if (rawData) {
@@ -293,35 +317,40 @@
           ...(parsedData ? { service_data: parsedData } : {}),
         });
       }
-      const cleanAliases = aliases
-        .map((a) => ({ name: (a.name || "").trim(), entity_id: (a.entity_id || "").trim(), area: (a.area || "").trim() }))
-        .filter((a) => a.name || a.entity_id);
-      return {
-        url: address,
-        token,
-        insecure_tls: Boolean(insecureTls),
-        rooms: bindings,
-        aliases: cleanAliases,
-        default_vacuum: defaultVacuum,
-      };
+      return bindings;
   }
 
-  async function save(event) {
-    const button = event.currentTarget;
-    button.disabled = true;
+  function aliasValues(list) {
+      return list
+        .map((a) => ({ name: (a.name || "").trim(), entity_id: (a.entity_id || "").trim(), area: (a.area || "").trim() }))
+        .filter((a) => a.name || a.entity_id);
+  }
+
+  async function save() {
+    if (saving) return;
+    saving = true;
     saveMessage = "";
     try {
-      await api("PUT", "/api/home-assistant", payload());
-      token = "";
+      const sent = {
+        url: address.trim(), token, insecure_tls: insecureTls, default_vacuum: defaultVacuum,
+        rooms: roomValues(rooms), aliases: aliasValues(aliases),
+      };
+      const roomDraft = JSON.stringify(rooms);
+      const aliasDraft = JSON.stringify(aliases);
+      savedConfig = await api("PUT", "/api/home-assistant", sent);
+      if (token === sent.token) token = "";
+      if (address.trim() === sent.url) address = savedConfig.url || "";
+      if (defaultVacuum === sent.default_vacuum) defaultVacuum = savedConfig.default_vacuum || "";
+      if (JSON.stringify(rooms) === roomDraft) rooms = copyRooms(savedConfig.rooms);
+      if (JSON.stringify(aliases) === aliasDraft) aliases = copyAliases(savedConfig.aliases);
       await refresh();
-      rooms = copyRooms(S.home_assistant?.rooms);
-      aliases = copyAliases(S.home_assistant?.aliases);
+      savedConfig = null;
       await Promise.all([loadInfo(), reload()]);
       saveMessage = "Настройки сохранены.";
       onsaved();
     } catch (e) {
       saveMessage = e.message;
-    } finally { button.disabled = false; }
+    } finally { saving = false; }
   }
 
   function rotateBridgeToken(event) {
@@ -354,6 +383,7 @@
       defaultVacuum = "";
       rooms = [];
       aliases = [];
+      savedConfig = null;
       info = null;
       await refresh();
     }, "Home Assistant отключён");
@@ -389,7 +419,7 @@
   </label>
 </div>
 <div class="row">
-  <button type="button" class="btn primary" id="ha-save" onclick={save}>Проверить и сохранить</button>
+  <button type="button" class="btn primary save" id="ha-save" disabled={saving || !connectionChanged} onclick={save}>Проверить и сохранить</button>
   {#if current.configured}
     <a href={current.url + "/config/integrations/dashboard"} target="_blank" rel="noopener">Открыть Home Assistant</a>
   {/if}
@@ -428,7 +458,7 @@
   <button type="button" class="btn" id="ha-add-room" onclick={addRoom}>Добавить комнату</button>
 </div>
 
-<button type="button" class="btn primary" onclick={save}>Сохранить настройки уборки</button>
+<button type="button" class="btn primary save" disabled={saving || !roomsChanged} onclick={save}>Сохранить настройки уборки</button>
 {:else if section === "Голос"}
 <h3>Голосовые псевдонимы</h3><p class="note">Быстрые имена для устройств или скриптов без задержки на нейросеть (например: «гостевой вайфай» → switch.guest_wifi).</p>
 <div id="ha-aliases">
@@ -450,7 +480,7 @@
   <button type="button" class="btn" id="ha-add-alias" onclick={addAlias}>Добавить псевдоним</button>
 </div>
 
-<button type="button" class="btn primary" onclick={save}>Сохранить псевдонимы</button>
+<button type="button" class="btn primary save" disabled={saving || !aliasesChanged} onclick={save}>Сохранить псевдонимы</button>
 {:else if section === "Мост"}
 <h3>Обратная связь (Home Assistant → Джарвис)</h3>
 <p class="note">Позволяет Home Assistant озвучивать уведомления через колонку, задавать вопросы ИИ, читать статус, менять громкость колонки и голоса, подсветку и музыку по API (<code>/api/ha/announce</code>, <code>/api/ha/status</code>, <code>/api/ha/action</code>). <a href="https://docs.neewfpv.com/yajarvis/features/ha-bridge-vosk/" target="_blank" rel="noopener">Готовый YAML для Home Assistant</a>.</p>
@@ -582,7 +612,7 @@
         {/if}
       </p>
       <div class="row">
-        <button type="button" class="btn primary" disabled={Boolean(phraseBusy[index])} onclick={() => savePhrase(index, false)}>Сохранить</button>
+        <button type="button" class="btn primary save" disabled={!canSavePhrase(phrase, index)} onclick={() => savePhrase(index, false)}>Сохранить</button>
         <button type="button" class="btn" disabled={Boolean(phraseBusy[index])} onclick={() => generatePhrase(index, Boolean(phrase.ready))}>
           {phrase.ready ? "Перезаписать" : "Записать"}
         </button>

@@ -71,7 +71,5 @@ export function profilePayload(profile, models) {
     payload.live_model = models.live;
     payload.gemini_models = profile.engine === "gemini" ? (models.geminiModels || []) : [];
   }
-  const needsElevenVoice = profile.engine === "eleven_realtime" || (profile.engine === "classic" && profile.tts_engine === "elevenlabs");
-  if (needsElevenVoice && !payload.tts_voice) throw new Error("Выберите голос ElevenLabs");
   return payload;
 }
