@@ -4397,10 +4397,18 @@ impl Engine {
         let (host, tools, p) = (self.host.clone(), self.tools.clone(), p.clone());
         // Голосовая модель и бэкенд получают контекст независимо друг от друга.
         let question = opening.map(|o| crate::llm::Turn { role: "assistant", content: o.text.clone() });
-        chatgpt::Brain::Subscription(Arc::new(move |task: String| {
+        chatgpt::Brain::Subscription(Arc::new(move |task: String, bound: Option<chatgpt::BoundFollowup>| {
             let (host, tools, p) = (host.clone(), tools.clone(), p.clone());
             let question = question.clone();
             Box::pin(async move {
+                if let Some(bound) = bound {
+                    let (_, defs) = tools.prepare().await;
+                    let available = defs.iter().any(|d| d["name"] == "home_assistant");
+                    return Ok(bound.dispatch(available, |args| async move {
+                        tokio::time::timeout(Duration::from_secs(15), tools.call("home_assistant", &args.to_string()))
+                            .await.unwrap_or_else(|_| "Home Assistant не ответил вовремя.".into())
+                    }).await);
+                }
                 // вход и подготовка дома параллельно; инструменты зависят от загруженного каталога
                 let t0 = Instant::now();
                 let ((ctx, defs), auth) = tokio::join!(tools.prepare(), async {

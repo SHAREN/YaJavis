@@ -71,10 +71,11 @@ pub fn signed_in(v: &Value) -> bool {
 pub struct BrainReply {
     pub text: String,
     pub close_dialog: bool,
+    status_target: Option<String>,
 }
 
 pub enum Brain {
-    Subscription(Arc<dyn Fn(String) -> BoxFut<Result<BrainReply, String>> + Send + Sync>),
+    Subscription(Arc<dyn Fn(String, Option<BoundFollowup>) -> BoxFut<Result<BrainReply, String>> + Send + Sync>),
     Plugin { host: Arc<Host>, id: String, turn: AtomicUsize },
 }
 
@@ -88,10 +89,11 @@ impl Brain {
     pub(crate) async fn answer(
         &self,
         task: &str,
+        bound: Option<BoundFollowup>,
         with_history: impl FnOnce(&str) -> String,
     ) -> Result<BrainReply, String> {
         let (host, id, turn) = match self {
-            Self::Subscription(ask) => return ask(with_history(task)).await,
+            Self::Subscription(ask) => return ask(with_history(task), bound).await,
             Self::Plugin { host, id, turn } => (host, id, turn),
         };
         let current = turn.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -105,8 +107,128 @@ impl Brain {
         };
         // Перебивание с новой задачей делает прежний голосовой ответ неактуальным.
         let text = if turn.load(Ordering::Acquire) == current { answer } else { String::new() };
-        Ok(BrainReply { text, close_dialog: false })
+        Ok(BrainReply { text, close_dialog: false, status_target: None })
     }
+}
+
+pub struct BoundFollowup {
+    entity: String,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl BoundFollowup {
+    pub(crate) async fn dispatch<F, Fut>(&self, available: bool, call: F) -> BrainReply
+    where
+        F: FnOnce(Value) -> Fut,
+        Fut: std::future::Future<Output = String>,
+    {
+        let text = if !available || !(self.current)() {
+            CLARIFY_DEVICE.to_string()
+        } else {
+            call(json!({"action": "turn_off", "entity_id": self.entity})).await
+        };
+        BrainReply { text, close_dialog: false, status_target: None }
+    }
+}
+
+#[derive(Clone)]
+struct StatusTarget {
+    entity: String,
+    question: Vec<String>,
+    turn: i64,
+    user_turns: usize,
+    at: Instant,
+}
+
+const FOLLOWUP_WINDOW: Duration = Duration::from_secs(30);
+const CLARIFY_DEVICE: &str = "Какое устройство выключить? Назови его, пожалуйста.";
+
+fn successful_status_target(name: &str, args: &str, result: &str) -> Option<String> {
+    if name != "home_assistant" || result.contains(['\n', '\r']) {
+        return None;
+    }
+    let args: Value = serde_json::from_str(args).ok()?;
+    if args.as_object()?.len() != 2 || args["action"] != "status" {
+        return None;
+    }
+    let entity = args["entity_id"].as_str()?;
+    let (domain, id) = entity.split_once('.')?;
+    if !matches!(domain, "light" | "switch") || id.is_empty() || id.len() > 255
+        || !id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return None;
+    }
+    let (name, state) = result.trim().rsplit_once(": ")?;
+    let mut parts = state.strip_suffix('.')?.split(", ");
+    if name.is_empty() || !matches!(parts.next()?, "включено" | "выключено") {
+        return None;
+    }
+    let details: Vec<_> = parts.collect();
+    if details.len() > 2 || !details.iter().all(|d| {
+        d.strip_suffix('%').or_else(|| d.strip_suffix('K')).is_some_and(|n| n.parse::<u32>().is_ok())
+    }) {
+        return None;
+    }
+    Some(entity.to_string())
+}
+
+fn is_off_pronoun(text: &str) -> bool {
+    let w: Vec<_> = words(text).into_iter().filter(|w| w != "пожалуйста" && w != "сейчас").collect();
+    w.len() == 2 && matches!(w[0].as_str(), "выключи" | "выключить" | "отключи" | "отключить")
+        && matches!(w[1].as_str(), "его" | "ее" | "это" | "их")
+}
+
+enum FollowupIntent {
+    Ordinary,
+    Clarify,
+    Bound(StatusTarget),
+}
+
+fn resolve_followup(
+    text: &str, task: &str, turn: i64, user_turns: usize, finalized: bool, previous: Option<&StatusTarget>,
+) -> FollowupIntent {
+    if !is_off_pronoun(task) {
+        if finalized && is_off_pronoun(text)
+            && previous.is_some_and(|p| turn != 0 && turn != p.turn
+                && user_turns == p.user_turns + 1 && p.at.elapsed() <= FOLLOWUP_WINDOW)
+        {
+            return FollowupIntent::Clarify;
+        }
+        return FollowupIntent::Ordinary;
+    }
+    let Some(p) = previous else { return FollowupIntent::Clarify };
+    if !finalized || turn == 0 || !is_off_pronoun(text) {
+        return FollowupIntent::Clarify;
+    }
+    let pronoun = |s: &str| words(s).into_iter().find(|w| matches!(w.as_str(), "его" | "ее" | "это" | "их"));
+    if pronoun(text) != pronoun(task) || !matches!(pronoun(text).as_deref(), Some("его" | "ее"))
+        || turn == p.turn || user_turns != p.user_turns + 1 || p.at.elapsed() > FOLLOWUP_WINDOW
+    {
+        return FollowupIntent::Clarify;
+    }
+    FollowupIntent::Bound(p.clone())
+}
+
+fn completed_status_target(
+    task: &str, now: &crate::session::UserTurnSnapshot, entity: Option<&str>,
+) -> Option<StatusTarget> {
+    let entity = entity?;
+    if !now.user_finalized || now.turn_id == 0
+        || !is_light_status_question(&now.text) || !is_light_status_question(task)
+        || words(&now.text) != words(task)
+    {
+        return None;
+    }
+    Some(StatusTarget { entity: entity.to_string(), question: words(task), turn: now.turn_id, user_turns: now.user_turns, at: Instant::now() })
+}
+
+fn is_light_status_question(text: &str) -> bool {
+    let w = words(text);
+    let has = |choices: &[&str]| w.iter().any(|s| choices.contains(&s.as_str()));
+    has(&["свет", "света", "освещение", "освещения", "лампа", "лампы", "светильник", "выключатель"])
+        && has(&["включен", "включена", "включено", "выключен", "выключена", "выключено", "горит", "работает", "статус", "состояние", "проверь"])
+        && !w.iter().any(|s| ["включи", "выключи", "отключи", "останов", "зажг"].iter().any(|p| s.starts_with(p)))
+        && !has(&["и", "или", "потом", "затем"])
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Weak<ChatGptSession>>>> = LazyLock::new(Mutex::default);
@@ -118,6 +240,9 @@ pub struct ChatGptSession {
     memory: Option<Arc<crate::memory::Memory>>,
     rt: tokio::runtime::Handle,
     brain: Option<Brain>,
+    status_target: Mutex<Option<StatusTarget>>,
+    speech_epoch: AtomicUsize,
+    delegation_seq: AtomicUsize,
     timers: Option<Arc<crate::timers::Timers>>,
     prompt_access: Option<PromptAccess>,
     pending: Mutex<Vec<i16>>,
@@ -200,6 +325,9 @@ impl ChatGptSession {
             memory: o.memory,
             rt: rt.clone(),
             brain: o.brain,
+            status_target: Mutex::default(),
+            speech_epoch: AtomicUsize::default(),
+            delegation_seq: AtomicUsize::default(),
             timers: o.timers,
             prompt_access,
             pending: Mutex::default(),
@@ -485,6 +613,7 @@ pub fn module_voice_event(p: Value) {
     let text = value.as_str().unwrap_or("");
     match kind {
         "speech_started" => {
+            s.speech_epoch.fetch_add(1, Ordering::SeqCst);
             // Some RTC sessions only send transcript deltas. A new VAD onset
             // must also delimit replies when the previous final never arrived.
             *s.turn.lock().unwrap() = TurnTiming::default();
@@ -501,7 +630,14 @@ pub fn module_voice_event(p: Value) {
                 turn.receiving_user = !finished;
                 if turn.bot_at.is_none() && !turn.voice_logged { turn.user_at = Some(Instant::now()); }
             }
-            if finished { s.dialog.on_streamed_user_final(text); } else { s.dialog.on_user(text); }
+            if finished {
+                s.dialog.on_streamed_user_final(text);
+                let now = s.dialog.user_turn_snapshot();
+                let mut target = s.status_target.lock().unwrap();
+                if target.as_ref().is_some_and(|p| p.turn == now.turn_id && p.question != words(&now.text)) {
+                    *target = None;
+                }
+            } else { s.dialog.on_user(text); }
         }
         "bot" => {
             {
@@ -605,13 +741,60 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     if crate::multiroom::house::matches(command) {
         return Ok(Value::String("Команда для домашней колонки уже обрабатывается локально. Не вызывай сервисы и не подтверждай отправку.".into()));
     }
+    let subscription = matches!(brain, Brain::Subscription(_));
+    let (seq, previous) = {
+        let mut target = s.status_target.lock().unwrap();
+        (s.delegation_seq.fetch_add(1, Ordering::SeqCst) + 1, target.take())
+    };
+    let mut turn = s.dialog.user_turn_snapshot();
+    if subscription && is_off_pronoun(task)
+        && previous.as_ref().is_some_and(|p| p.at.elapsed() <= FOLLOWUP_WINDOW)
+    {
+        for _ in 0..30 {
+            if turn.turn_id != 0 && turn.user_finalized && previous.as_ref().is_some_and(|p| turn.turn_id != p.turn) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            turn = s.dialog.user_turn_snapshot();
+        }
+    }
+    let epoch = s.speech_epoch.load(Ordering::SeqCst);
+    let bound = if subscription {
+        match resolve_followup(&turn.text, task, turn.turn_id, turn.user_turns, turn.user_finalized, previous.as_ref()) {
+            FollowupIntent::Clarify => return Ok(Value::String(CLARIFY_DEVICE.into())),
+            FollowupIntent::Bound(p) => {
+                let session = s.clone();
+                let turn_id = turn.turn_id;
+                let text = turn.text.clone();
+                Some(BoundFollowup {
+                    entity: p.entity,
+                    current: Arc::new(move || {
+                        let now = session.dialog.user_turn_snapshot();
+                        !session.cancelled.load(Ordering::SeqCst) && !session.dialog.stop_requested()
+                            && session.delegation_seq.load(Ordering::SeqCst) == seq
+                            && session.speech_epoch.load(Ordering::SeqCst) == epoch
+                            && now.turn_id == turn_id && now.user_finalized && now.text == text
+                            && p.at.elapsed() <= FOLLOWUP_WINDOW
+                    }),
+                })
+            }
+            FollowupIntent::Ordinary => None,
+        }
+    } else { None };
     let t0 = Instant::now();
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", task.chars().count());
-    let answer = s.dialog.deferred.backend(task, brain.answer(task, |t| s.with_history(t)));
+    let answer = s.dialog.deferred.backend(task, brain.answer(task, bound, |t| s.with_history(t)));
     let r = match tokio::time::timeout(Duration::from_secs(55), answer).await {
         Ok(Ok(reply)) => {
             if s.dialog.stop_requested() || s.cancelled.load(Ordering::Acquire) {
                 return Ok(Value::String(String::new()));
+            }
+            if subscription {
+                let mut target = s.status_target.lock().unwrap();
+                let now = s.dialog.user_turn_snapshot();
+                if s.speech_epoch.load(Ordering::SeqCst) == epoch && s.delegation_seq.load(Ordering::SeqCst) == seq {
+                    *target = completed_status_target(task, &now, reply.status_target.as_deref());
+                }
             }
             let mut reply_text = reply.text;
             if reply.close_dialog
@@ -768,7 +951,7 @@ fn recover_after_tools(
     }
     let text = parts.join(" ");
     let close_dialog = music_turn.should_close(&text);
-    Some(BrainReply { text, close_dialog })
+    Some(BrainReply { text, close_dialog, status_target: None })
 }
 
 pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile, instructions: &str, history: &[crate::llm::Turn], text: &str, tools: Option<&Tools>, defs: Vec<Value>) -> Result<BrainReply, String> {
@@ -791,6 +974,8 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
     let started = Instant::now();
     let mut executed: Vec<String> = Vec::new();
     let mut music_turn = crate::music::MusicTurnTracker::default();
+    let mut status_target = None;
+    let mut call_count = 0usize;
     for _ in 0..5 {
         let step_timeout = if executed.is_empty() {
             crate::llm::answer_limit()
@@ -836,6 +1021,10 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
         };
         let answer = r.get("answer").or(r.get("Answer")).and_then(Value::as_str).unwrap_or("").trim().to_string();
         let calls = r.get("calls").or(r.get("Calls")).and_then(Value::as_array).cloned().unwrap_or_default();
+        if r["output"].as_array().is_some_and(|output| output.iter().any(|item| item["type"] == "web_search_call")) {
+            call_count += 1;
+            status_target = None;
+        }
         if !calls.is_empty() && !answer.is_empty()
             && let Some(tx) = on_delta.as_ref()
         {
@@ -849,7 +1038,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
                 return Err("модель ничего не ответила".into());
             }
             let close_dialog = music_turn.should_close(&answer);
-            return Ok(BrainReply { text: answer, close_dialog });
+            return Ok(BrainReply { text: answer, close_dialog, status_target });
         }
         let Some(tools) = tools else { return Err("модель попросила инструмент, которого нет".into()) };
         if calls.len()>32{return Err("Слишком много вызовов инструментов".into());}
@@ -863,6 +1052,8 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
         let mut direct: Vec<String> = Vec::new();
         let mut direct_ok = true;
         for c in calls {
+            call_count += 1;
+            status_target = None;
             let name = c.get("name").and_then(Value::as_str).unwrap_or("");
             let args = c.get("arguments").and_then(Value::as_str).unwrap_or("");
             if !defs.iter().any(|d| d["name"] == name) {
@@ -887,6 +1078,9 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
                     }
                 },
             };
+            if call_count == 1 && !by_speaker {
+                status_target = successful_status_target(name, args, &result);
+            }
             if !by_speaker {
                 executed.push(result.clone());
             }
@@ -896,7 +1090,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
             }
             music_turn.observe_tool(name, args, &result);
             if name == "end_conversation" && tools.is_stop_requested() {
-                return Ok(BrainReply { text: String::new(), close_dialog: false });
+                return Ok(BrainReply { text: String::new(), close_dialog: false, status_target: None });
             }
             log::info!("подписка: {name}({args}) → {result}");
             if full_output.is_none(){input.push(json!({"type": "function_call", "name": c["name"], "arguments": c["arguments"], "call_id": c["call_id"]}));}
@@ -907,7 +1101,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
             crate::lat::mark("LLM: итог инструмента без второго шага");
             let text = direct.join(" ");
             let close_dialog = music_turn.should_close(&text);
-            return Ok(BrainReply { text, close_dialog });
+            return Ok(BrainReply { text, close_dialog, status_target });
         }
     }
     if let Some(reply) = recover_after_tools(&executed, &music_turn) {
@@ -918,6 +1112,83 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
 
 #[cfg(test)]
 mod tests {
+    fn snapshot(turn_id: i64, user_turns: usize, text: &str, user_finalized: bool) -> crate::session::UserTurnSnapshot {
+        crate::session::UserTurnSnapshot {
+            turn_id, user_turns, text: text.into(), recent: Vec::new(), user_finalized, turn_complete: false,
+            since_last_user_chunk: std::time::Duration::ZERO, has_recent_input: true,
+        }
+    }
+
+    fn hall_status() -> super::StatusTarget {
+        super::StatusTarget { entity: "switch.hall".into(), question: super::words("В холле свет включён?"), turn: 10, user_turns: 2, at: std::time::Instant::now() }
+    }
+
+    #[test]
+    fn live_followup_requires_one_successful_exact_light_status() {
+        let status = |args: &str, result: &str| super::successful_status_target("home_assistant", args, result);
+        assert_eq!(status(r#"{"action":"status","entity_id":"switch.hall"}"#, "Свет в холле: включено.").as_deref(), Some("switch.hall"));
+        assert_eq!(status(r#"{"action":"status","entity_id":"light.hall"}"#, "Свет: включено, 60%, 4000K.").as_deref(), Some("light.hall"));
+        assert_eq!(status(r#"{"action":"status","entity_id":"light.hall"}"#, "Свет: выключено.").as_deref(), Some("light.hall"));
+        for (args, result) in [
+            (r#"{"action":"status","entity_id":"switch.hall"}"#, "Устройство не найдено."),
+            (r#"{"action":"status","entity_id":"switch.hall"}"#, "Свет: недоступно."),
+            (r#"{"action":"status","entity_id":"vacuum.robot"}"#, "Пылесос: включено."),
+            (r#"{"action":"status","entity_id":["switch.hall","light.hall"]}"#, "Свет: включено."),
+            (r#"{"action":"status","entity_id":"switch.hall","area":"hall"}"#, "Свет: включено."),
+            (r#"{"action":"turn_on","entity_id":"switch.hall"}"#, "Свет: включено."),
+        ] {
+            assert!(status(args, result).is_none());
+        }
+        assert!(super::successful_status_target("other", r#"{"action":"status","entity_id":"switch.hall"}"#, "Свет: включено.").is_none());
+    }
+
+    #[test]
+    fn live_followup_binds_only_the_next_finalized_matching_turn() {
+        use super::FollowupIntent::{Bound, Clarify, Ordinary};
+        let question = "В холле свет включён?";
+        let entity = super::successful_status_target("home_assistant", r#"{"action":"status","entity_id":"switch.hall"}"#, "Свет в холле: включено.").unwrap();
+        let completed = snapshot(10, 2, question, true);
+        let previous = super::completed_status_target(question, &completed, Some(&entity)).unwrap();
+        let resolve = super::resolve_followup;
+        assert!(matches!(resolve("Выключи его", "Выключи его", 11, 3, true, Some(&previous)), Bound(ref p) if p.entity == "switch.hall"));
+        assert!(matches!(resolve("Выключи его", "Выключи его", 11, 3, false, Some(&previous)), Clarify));
+        assert!(matches!(resolve("Выключи его", "Выключи его", 11, 3, true, None), Clarify));
+        assert!(matches!(resolve("Выключи его", "Выключи его", 12, 4, true, Some(&previous)), Clarify));
+        assert!(matches!(resolve("Выключи это", "Выключи это", 11, 3, true, Some(&previous)), Clarify));
+        assert!(matches!(resolve("Останови пылесос", "Выключи его", 11, 3, true, Some(&previous)), Clarify));
+        assert!(matches!(resolve("Выключи его", "Останови пылесос", 11, 3, true, Some(&previous)), Clarify));
+        assert!(matches!(resolve("Останови пылесос", "Останови пылесос", 11, 3, true, Some(&previous)), Ordinary));
+        assert!(matches!(resolve("Какая погода?", "Какая погода?", 11, 3, false, Some(&previous)), Ordinary));
+        let stale = super::StatusTarget { at: std::time::Instant::now() - super::FOLLOWUP_WINDOW - std::time::Duration::from_secs(1), ..hall_status() };
+        assert!(matches!(resolve("Выключи его", "Выключи его", 11, 3, true, Some(&stale)), Clarify));
+        assert!(super::completed_status_target(question, &snapshot(10, 2, "На кухне свет включён?", true), Some(&entity)).is_none());
+        assert!(super::completed_status_target(question, &snapshot(10, 2, question, false), Some(&entity)).is_none());
+        assert!(super::completed_status_target(question, &completed, None).is_none());
+        assert!(!super::is_light_status_question("Выключи свет в холле"));
+    }
+
+    #[tokio::test]
+    async fn live_bound_dispatch_uses_only_the_guarded_entity() {
+        let target = match super::resolve_followup("Выключи его", "Выключи его", 11, 3, true, Some(&hall_status())) {
+            super::FollowupIntent::Bound(p) => p.entity,
+            _ => panic!("expected bound target"),
+        };
+        let bound = super::BoundFollowup { entity: target, current: std::sync::Arc::new(|| true) };
+        let calls = std::sync::Mutex::new(Vec::new());
+        let recorded = &calls;
+        let reply = bound.dispatch(true, |args| async move {
+            recorded.lock().unwrap().push(args);
+            "Свет: выключено.".into()
+        }).await;
+        assert_eq!(reply.text, "Свет: выключено.");
+        assert_eq!(*calls.lock().unwrap(), vec![serde_json::json!({"action":"turn_off","entity_id":"switch.hall"})]);
+        let stopped = super::BoundFollowup { entity: "light.hall".into(), current: std::sync::Arc::new(|| false) };
+        for (b, available) in [(&stopped, true), (&bound, false)] {
+            let reply = b.dispatch(available, |_| async { "unexpected call".into() }).await;
+            assert_eq!(reply.text, super::CLARIFY_DEVICE);
+        }
+    }
+
     #[tokio::test]
     async fn provider_close_does_not_mask_connection_failure(){
         let closed=tokio::sync::Notify::new();
@@ -928,10 +1199,10 @@ mod tests {
     }
     #[tokio::test]
     async fn subscription_still_uses_the_station_context() {
-        let brain = super::Brain::Subscription(std::sync::Arc::new(|text| Box::pin(async move {
-            Ok(super::BrainReply { text, close_dialog: true })
+        let brain = super::Brain::Subscription(std::sync::Arc::new(|text, _| Box::pin(async move {
+            Ok(super::BrainReply { text, close_dialog: true, status_target: None })
         })));
-        let reply = brain.answer("question", |t| format!("context {t}")).await.unwrap();
+        let reply = brain.answer("question", None, |t| format!("context {t}")).await.unwrap();
         assert_eq!(reply.text, "context question");
         assert!(reply.close_dialog);
     }
@@ -963,16 +1234,16 @@ mod tests {
         let brain = super::Brain::plugin(host.clone(), "example-llm");
         let no_history = |_: &str| -> String { panic!("read station memory") };
         for task in ["Вопрос", "А когда?", "Проверь ответ", "Новый разговор"] {
-            let reply = brain.answer(task, no_history).await.unwrap();
+            let reply = brain.answer(task, None, no_history).await.unwrap();
             assert_eq!(reply.text, format!("Voice {task}"));
             assert!(!reply.close_dialog);
         }
         let unavailable = "Нет ответа от выбранного помощника. Проверьте подключение.";
         for task in ["err", "empty", "tool"] {
-            assert_eq!(brain.answer(task, no_history).await.unwrap().text, unavailable);
+            assert_eq!(brain.answer(task, None, no_history).await.unwrap().text, unavailable);
         }
         host.set_enabled("example-llm", false).await.unwrap();
-        assert_eq!(brain.answer("test", no_history).await.unwrap().text, unavailable);
+        assert_eq!(brain.answer("test", None, no_history).await.unwrap().text, unavailable);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1050,9 +1321,9 @@ mod tests {
         let s = ChatGptSession::open(&tokio::runtime::Handle::current(), Open {
             plugin_started: true, dot_id: String::new(), speaker: None, host,
             voice: "cove".into(), thread: Value::Null, instructions: String::new(),
-            brain: Some(Brain::Subscription(Arc::new(|task| Box::pin(async move {
+            brain: Some(Brain::Subscription(Arc::new(|task, _| Box::pin(async move {
                 assert_eq!(task.rsplit_once(TASK_MARK).map(|(_, task)| task), Some("ответ"));
-                Ok(BrainReply { text: "понял".into(), close_dialog: false })
+                Ok(BrainReply { text: "понял".into(), close_dialog: false, status_target: None })
             })))),
             timers: None, journal: Arc::new(Journal::default()), memory: None, proxy: None,
         });
