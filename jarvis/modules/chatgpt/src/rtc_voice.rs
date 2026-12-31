@@ -1183,7 +1183,7 @@ impl RtcVoice {
         let feed_meter=meter.clone();
         let feeder=tokio::spawn(async move{
             let mut encoder=match opus::Encoder::with_bitrate(bitrate){Ok(e)=>e,Err(e)=>{emit(&services,&feed_id,"error",e.into()).await;return;}};
-            let mut mic = super::mic::MicClock::new();
+            let mut mic = super::mic::MicClock::for_rtc(is_dot);
             let mut tick=tokio::time::interval(Duration::from_millis(20));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {tokio::select!{_=receiver_feed.changed()=>break,_=tick.tick()=>{
                 let pcm = mic.take(&mut feed.lock().unwrap());
