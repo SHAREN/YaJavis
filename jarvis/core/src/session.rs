@@ -85,6 +85,9 @@ pub trait Session: Send + Sync {
     fn wake_interrupt(&self) { self.dialog().mute(); }
     // Observations only. Never drive mute or cancellation from these lossy samples.
     fn input_state(&self, _active: bool, _muted: bool, _gated: bool) {}
+    /// The current input may include loudspeaker echo, or its capture is not verified.
+    /// A player being open alone is not evidence that it is producing sound.
+    fn mic_echo_risk(&self, _risk: bool) {}
     fn playback(&self, _event: &'static str) {}
     fn wants_playback(&self) -> bool { false }
     /// Озвучка генерируется быстрее реального времени: движок притормаживает чтение,

@@ -760,6 +760,12 @@ fn handoff_initial_audio(
         let wake = if ready(&st.preroll_clean, preroll) { &st.preroll_clean[..] } else { preroll };
         session.calibrate_mic(&boost(wake, mic_boost_db));
     }
+    // If the initial buffer falls back to raw input, keep any extra bootstrap
+    // gain conservative. The already-measured wake gain is still available.
+    let clean_initial = (hold.is_empty() || ready(&st.hold_clean, &st.hold))
+        && (before.is_empty() || ready(&st.preroll_clean, preroll))
+        && st.first_whisper.is_none();
+    session.mic_echo_risk(!clean_initial);
     let mut first = Vec::with_capacity(before.len() + hold.len());
     first.extend_from_slice(before);
     first.extend_from_slice(hold);
@@ -2525,6 +2531,7 @@ impl Engine {
                     let input_locked = live.as_ref().is_some_and(|session| session.dialog().followups_blocked());
                     let mut playing_voice = false;
                     let mut proc_stats = CaptureStats::default();
+                    let mut mixed_capture = false;
                     // Разговор ещё открывается, а сигнал отклика уже звучит: без очистки
                     // нейросеть получала его вместо первых слов.
                     if let Some(before) = before_wake.filter(|_| !mic_muted) {
@@ -2582,6 +2589,7 @@ impl Engine {
                                 st.hold_clean.extend_from_slice(&clean);
                             }
                         } else if !late.is_empty() {
+                            mixed_capture = true;
                             late.append(&mut clean);
                             std::mem::swap(&mut late, &mut clean);
                         }
@@ -2898,6 +2906,9 @@ impl Engine {
                     let suppress_echo = hides_answer_echo(barge_enabled, muted_input);
                     if let Some(session) = &live {
                         session.input_state(heard, mic_muted, closing || suppress_echo);
+                        session.mic_echo_risk(mic_muted || muted_input || closing || suppress_echo
+                            || clean.is_empty() || mixed_capture || proc_stats.echo_active || proc_stats.render_rms > 60.0
+                            || music);
                     }
                     if let Some(v) = e.human_vad.get() {
                         if live.is_some() && !mic_muted && !closing && !input_locked && !clean.is_empty() {
@@ -9648,6 +9659,7 @@ mod tests {
         fed: std::sync::Mutex<Vec<Vec<i16>>>,
         heard_before_first_feed: std::sync::Mutex<Option<bool>>,
         echo: std::sync::atomic::AtomicUsize,
+        echo_risk: std::sync::atomic::AtomicBool,
         wake: std::sync::Mutex<Vec<i16>>,
         opened_at: std::time::Instant,
     }
@@ -9660,6 +9672,7 @@ mod tests {
                 fed: std::sync::Mutex::default(),
                 heard_before_first_feed: std::sync::Mutex::new(None),
                 echo: Default::default(),
+                echo_risk: std::sync::atomic::AtomicBool::new(true),
                 wake: Default::default(),
                 opened_at,
             })
@@ -9679,6 +9692,7 @@ mod tests {
             self.fed.lock().unwrap().push(pcm.to_vec());
         }
         fn expect_reply_echo(&self, samples: usize) { self.echo.store(samples, std::sync::atomic::Ordering::SeqCst); }
+        fn mic_echo_risk(&self, risk: bool) { self.echo_risk.store(risk, std::sync::atomic::Ordering::SeqCst); }
         fn calibrate_mic(&self, wake: &[i16]) {
             assert!(self.fed.lock().unwrap().is_empty(), "мерка нужна до первого звука");
             *self.wake.lock().unwrap() = wake.to_vec();
@@ -9689,6 +9703,26 @@ mod tests {
         fn say(&self, _text: &str) -> Result<(), String> { Ok(()) }
         fn close(&self) {}
         fn dialog(&self) -> &crate::session::Dialog { &self.dialog }
+    }
+
+    #[test]
+    fn startup_handoff_marks_verified_clean_input_and_raw_fallback_without_losing_audio() {
+        for clean in [true, false] {
+            let opening_at = std::time::Instant::now();
+            let pcm = vec![20; 1600];
+            let mut st = super::St {
+                holding: true,
+                hold: pcm.clone(),
+                hold_clean: if clean { pcm.clone() } else { Vec::new() },
+                ..Default::default()
+            };
+            let spy = SpySession::new(opening_at);
+            let sess: std::sync::Arc<dyn crate::session::Session> = spy.clone();
+            super::handoff_initial_audio(
+                &mut st, "chatgpt", &[], opening_at, 0, false, &sess);
+            assert_eq!(spy.echo_risk.load(std::sync::atomic::Ordering::SeqCst), !clean);
+            assert_eq!(spy.all_samples(), pcm);
+        }
     }
 
     #[test]

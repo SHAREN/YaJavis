@@ -160,7 +160,7 @@ pub(crate) struct MicLevel {
 
 impl MicLevel {
     /// Уже найденное усиление; нового звука не слушает.
-    fn known(&self) -> Option<f32> {
+    pub(crate) fn known(&self) -> Option<f32> {
         self.gain
     }
     pub(crate) fn gain(&mut self, who: &str, pcm: &[i16]) -> f32 {

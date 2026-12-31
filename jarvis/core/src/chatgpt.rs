@@ -2,6 +2,7 @@
 //! звук микрофона уходит плагину (voice.feed), голос и расшифровки приходят событиями voice.event.
 
 pub(crate) mod home;
+mod dot_mic_gain;
 
 use crate::{
     journal::Journal,
@@ -184,6 +185,7 @@ pub struct ChatGptSession {
     turn:Mutex<TurnTiming>,
     last_input: Mutex<Option<Instant>>,
     mic_level: Mutex<crate::cloud_voice::MicLevel>,
+    dot_mic_gain: Option<Mutex<dot_mic_gain::DotMicGain>>,
     proxy: Option<Arc<crate::vpn::Proxy>>,
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
@@ -274,6 +276,7 @@ impl ChatGptSession {
             done: (Mutex::new(false), Condvar::new()),
             created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
             mic_level: Mutex::default(),
+            dot_mic_gain: (!o.dot_id.is_empty()).then(|| Mutex::new(dot_mic_gain::DotMicGain::default())),
             proxy: o.proxy,
             last_failure: Mutex::new(None),
         });
@@ -426,9 +429,20 @@ impl ChatGptSession {
             self.pending.lock().unwrap().clear();
             return;
         }
-        let gain = self.mic_level.lock().unwrap().gain("ChatGPT", pcm).min(max_gain);
+        let (gain, estimate) = {
+            let mut level = self.mic_level.lock().unwrap();
+            let gain = level.gain("ChatGPT", pcm).min(max_gain);
+            (gain, level.known())
+        };
         let raised;
-        let pcm = if gain > 1.0 {
+        let pcm = if let Some(dot) = &self.dot_mic_gain {
+            let mut dot = dot.lock().unwrap();
+            raised = dot.apply(pcm, estimate, max_gain);
+            if dot.take_bootstrap_notice() {
+                log::info!("ChatGPT Dot: стартовое усиление микрофона до 3 раз, пока уточняется уровень голоса");
+            }
+            &raised[..]
+        } else if gain > 1.0 {
             raised = crate::cloud_voice::louder(pcm, gain);
             &raised[..]
         } else {
@@ -496,7 +510,27 @@ impl Session for ChatGptSession {
         self.queue(pcm, MIC_GAIN_OVER_REPLY);
     }
     fn calibrate_mic(&self, wake: &[i16]) {
-        self.mic_level.lock().unwrap().gain("ChatGPT", wake);
+        let estimate = {
+            let mut level = self.mic_level.lock().unwrap();
+            level.gain("ChatGPT", wake);
+            level.known()
+        };
+        if let Some(dot) = &self.dot_mic_gain {
+            dot.lock().unwrap().prime(estimate, MIC_GAIN_MAX);
+        }
+    }
+    fn expect_reply_echo(&self, samples: usize) {
+        if let Some(dot) = &self.dot_mic_gain {
+            dot.lock().unwrap().expect_echo(samples);
+        }
+    }
+    fn mic_echo_risk(&self, risk: bool) {
+        if let Some(dot) = &self.dot_mic_gain {
+            dot.lock().unwrap().set_echo_risk(risk);
+        }
+    }
+    fn feed_over_reply_unboosted(&self, pcm: &[i16]) {
+        self.queue(pcm, if self.dot_mic_gain.is_some() { 1.0 } else { MIC_GAIN_OVER_REPLY });
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.out_rx.lock().unwrap().take()
@@ -1289,6 +1323,10 @@ mod tests {
     }
 
     fn with_session(name: &str, check: impl FnOnce(&super::ChatGptSession)) {
+        with_session_kind(name, "", check);
+    }
+
+    fn with_session_kind(name: &str, dot_id: &str, check: impl FnOnce(&super::ChatGptSession)) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let dir = std::env::temp_dir().join(format!("jarvis-cgpt-{name}-{}", std::process::id()));
@@ -1298,7 +1336,7 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 super::Open {
                     plugin_started: false,
-                    dot_id: String::new(),
+                    dot_id: dot_id.to_owned(),
                     speaker: None,
                     host,
                     voice: "cove".into(),
@@ -1338,6 +1376,61 @@ mod tests {
 
     fn wake(room: f32, voice: f32) -> Vec<i16> {
         [tone(32_000, room), tone(11_200, voice)].concat()
+    }
+
+    #[test]
+    fn dot_startup_feed_raises_quiet_input_without_latching_the_measurement() {
+        with_session_kind("dot-start", "test-dot", |s| {
+            super::Session::mic_echo_risk(s, false);
+            let room = tone(32_000, 2.0);
+            let question = tone(11_200, 20.0);
+            super::Session::feed(s, &room);
+            // The very first question is still below the normal estimator's
+            // threshold, even though its queued representation is louder.
+            super::Session::feed(s, &question);
+            assert!(s.mic_level.lock().unwrap().known().is_none());
+            let sent = std::mem::take(&mut *s.pending.lock().unwrap());
+            assert_eq!(sent.len(), room.len() + question.len());
+            assert!(rms(&sent[room.len()..]) > 50.0);
+            // The usual strong voice still determines the final gain from
+            // its original levels, not the already amplified pending audio.
+            super::Session::feed(s, &tone(16_000, 150.0));
+            assert!(s.mic_level.lock().unwrap().known().is_some_and(|g| g > 10.0));
+        });
+        with_session("ordinary-start", |s| {
+            super::Session::mic_echo_risk(s, false);
+            let pcm = tone(11_200, 20.0);
+            super::Session::feed(s, &pcm);
+            assert_eq!(&*s.pending.lock().unwrap(), &pcm);
+        });
+    }
+
+    #[test]
+    fn dot_initial_echo_prefix_and_real_playback_context_limit_startup_gain() {
+        with_session_kind("dot-echo", "test-dot", |s| {
+            let pcm = vec![20; 640];
+            super::Session::mic_echo_risk(s, false);
+            super::Session::expect_reply_echo(s, 160);
+            super::Session::feed(s, &pcm);
+            let sent = std::mem::take(&mut *s.pending.lock().unwrap());
+            assert_eq!(&sent[..160], &pcm[..160]);
+            assert_eq!(sent.len(), pcm.len());
+            assert!(sent[600] >= 58);
+
+            // The long-lived player may be open without sound. Do not equate
+            // the over-reply entry point with actual echo risk.
+            super::Session::feed_over_reply(s, &pcm);
+            let sent = std::mem::take(&mut *s.pending.lock().unwrap());
+            assert!(sent.iter().all(|&x| (58..=60).contains(&x)));
+
+            super::Session::mic_echo_risk(s, true);
+            super::Session::feed_over_reply(s, &pcm);
+            assert_eq!(std::mem::take(&mut *s.pending.lock().unwrap()), pcm);
+            super::Session::mic_echo_risk(s, false);
+            // Leaking echo has an explicit bypass; never apply our provisional gain.
+            super::Session::feed_over_reply_unboosted(s, &pcm);
+            assert_eq!(std::mem::take(&mut *s.pending.lock().unwrap()), pcm);
+        });
     }
 
     #[test]
