@@ -32,18 +32,18 @@
 
   const ranges = [
     {
-      key: "wake_sensitivity", label: "Чувствительность", min: 1, max: 10, step: 1,
-      hint: "Выше — слышит издалека, но чаще срабатывает зря. Ниже — звать нужно чётче.",
+      key: "wake_sensitivity", label: "Чувствительность к слову активации", min: 1, max: 10, step: 1,
+      hint: "Для «Джарвис» и обученных слов. Выше — слышит издалека, но чаще срабатывает зря. На штатную Алису и Яндекс не влияет.",
       format: String, message: "Чувствительность сохранена",
     },
     {
       key: "mic_gain_db", label: "Общее усиление микрофона", min: 0, max: 42, step: 3,
-      hint: "Если колонка слышит только вблизи. Прибавляйте по 6 дБ: слишком много — больше ложных срабатываний.",
+      hint: "Усиливает звук для распознавания слов Джарвисом и для разговора. На штатную Алису не влияет. Прибавляйте по 6 дБ: слишком много — больше ложных срабатываний.",
       format: (value) => `+${value} дБ`, message: "Общее усиление микрофона сохранено",
     },
     {
       key: "mic_boost_db", label: "Усиление микрофона для ИИ", min: 5, max: 24, step: 1,
-      hint: "Минимум +5 дБ. Если ассистент переспрашивает, прибавьте ещё. На слово активации не влияет.",
+      hint: "Усиливает речь для ИИ после активации. Если ассистент переспрашивает, прибавьте ещё. На распознавание слова активации не влияет.",
       format: (value) => `+${value} дБ`, message: "Усиление микрофона сохранено",
     },
   ];
@@ -81,6 +81,7 @@
   import { goto } from "$app/navigation";
   import { ask } from "#helpers/ask.js";
   import { settingFor } from "#helpers/preferences.js";
+  import { wakeDetectorKinds } from "#helpers/wakeSettings.js";
   import House from "./House.svelte";
   import VoiceGlobal from "./VoiceGlobal.svelte";
   import Rooms from "./Rooms.svelte";
@@ -103,6 +104,9 @@
   let state = $state.raw(S);
   let rangesInEdit = $state({});
   let settings = $derived(state.settings);
+  let wakeOn = $derived(!!settings.wake_enabled && !pending.has("wake_enabled"));
+  let wakeKinds = $derived(wakeDetectorKinds(state.profiles || [], !!settings.wake_training));
+  let detectorOn = $derived(wakeOn && wakeKinds.detector);
   let word = $derived(settings.wake_word || "Джарвис");
   let timezone = $derived(settings.timezone || "UTC");
   let bargePaused = $derived(state.speaker?.barge_in_paused_until || 0);
@@ -359,6 +363,7 @@
 
   function saveRange(range, value) {
     const { key, message } = range;
+    if (key === "wake_sensitivity" && !detectorOn) return;
     return save(key, () => ({ [key]: value }), message);
   }
 
@@ -375,10 +380,10 @@
   </section>
 {/snippet}
 
-{#snippet toggle(label, key, checked, onChange, hint = "")}
-  <div class="f">
+{#snippet toggle(label, key, checked, onChange, hint = "", disabled = false)}
+  <div class="f" class:wake-disabled={disabled}>
     <label for={"speaker-" + key}>{label}</label>
-    <SettingSelect id={"speaker-" + key} {label} value={checked} disabled={pending.has(key)} onchange={onChange} />
+    <SettingSelect id={"speaker-" + key} {label} value={checked} disabled={disabled || pending.has(key)} onchange={onChange} />
     {#if hint}<small>{hint}</small>{/if}
   </div>
 {/snippet}
@@ -580,12 +585,15 @@
 
 {#snippet wakeFields()}
 
-  {@render toggle("Откликаться на слово активации", "wake_enabled", !!settings.wake_enabled,
-    (value) => saveToggle("wake_enabled", value, "Джарвис снова слушает", "Джарвис больше не откликается на слово"),
-    "Выключите, если Джарвис нужен только по кнопке «Поговорить». Алиса работает в любом случае.")}
+  {@render toggle("Отклик Джарвиса на слова активации", "wake_enabled", !!settings.wake_enabled,
+    (value) => saveToggle("wake_enabled", value, "Джарвис снова слушает", "Джарвис больше не откликается на слова"),
+    "Управляет откликом Джарвиса на слова, выбранные у ассистентов, включая «Алиса» и «Яндекс» в режиме «Без Алисы». Штатная Алиса продолжает работать, если включена на колонке. По кнопке «Поговорить» Джарвис доступен и без слов.")}
+  {#if !wakeOn}
+    <p class="note">Настройки отклика на слова станут доступны после включения. Их значения сохраняются.</p>
+  {/if}
   {@render toggle("Перебивать ответ словом активации", "wake_interrupt", settings.wake_interrupt !== false,
     (value) => saveToggle("wake_interrupt", value, "Слово активации перебивает ответ", "Слово активации не перебивает ответ"),
-    "Отключите, если колонка обрывает свой ответ на первом слове. «Стоп» работает всегда.")}
+    "Позволяет остановить ответ Джарвиса выбранным словом активации. «Стоп» работает всегда.", !wakeOn)}
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
     bargePaused
@@ -596,7 +604,7 @@
     "Имя прозвучало в чужом разговоре («Джарвис вчера не понял») — колонка промолчит.")}
   {@render toggle("Не отвлекаться на имена других ассистентов", "keep_assistant", settings.keep_assistant !== false,
     (value) => saveToggle("keep_assistant", value, "Во время разговора чужое имя не сработает", "Имя другого ассистента переключит разговор на него"),
-    "Говорите с Яндексом и вспомнили Джарвиса — Джарвис не вмешается. Закончите разговор, и имена снова работают у всех.")}
+    "Говорите с Яндексом и вспомнили Джарвиса — Джарвис не вмешается. Закончите разговор, и имена снова работают у всех.", !wakeOn)}
   {@render toggle("Отвечать шёпотом на шёпот", "whisper_reply", settings.whisper_reply !== false,
     (value) => saveToggle("whisper_reply", value, "На шёпот Джарвис ответит шёпотом", "Джарвис всегда отвечает в голос"),
     "Позовите и спросите шёпотом. Шепчет голос Gemini, у остальных — свой голос, но совсем тихо.")}
@@ -612,29 +620,29 @@
     "Короткий нисходящий сигнал, когда Джарвис перестал слушать после ответа.")}
   {@render toggle("Быстрый отклик", "wake_reply_enabled", settings.wake_reply_enabled !== false,
     (value) => saveToggle("wake_reply_enabled", value, "Отклик включён", "Отклик выключен"),
-    "После слова активации Джарвис отвечает голосом или коротким сигналом.")}
+    "После слова активации Джарвис отвечает голосом или коротким сигналом.", !wakeOn)}
   {#if settings.wake_reply_enabled !== false}
-    <div class="f">
+    <div class="f" class:wake-disabled={!wakeOn}>
       <label for="wake-reply-sound">Чем откликаться</label>
       <SettingSelect id="wake-reply-sound" label="Чем откликаться" value={settings.wake_reply_sound || "voice"}
-        options={[["voice", "Голосом («угу»)"], ["alice", "Системным звуком"]]} disabled={pending.has("wake_reply_sound")}
+        options={[["voice", "Голосом («угу»)"], ["alice", "Системным звуком"]]} disabled={!wakeOn || pending.has("wake_reply_sound")}
         onchange={(id) => save("wake_reply_sound", () => ({ wake_reply_sound: id }), id === "alice" ? "Отклик системным звуком" : "Отклик голосом")} />
     </div>
     {@render toggle("Мгновенный отклик", "wake_reply_instant", !!settings.wake_reply_instant,
       (value) => saveToggle("wake_reply_instant", value, "Отклик сразу вместе с кольцом", "Отклик после короткой паузы"),
-      "Звук сразу, вместе с кольцом. Выключено — ждёт четверть секунды и не перебивает слитную фразу.")}
+      "Звук сразу, вместе с кольцом. Выключено — ждёт четверть секунды и не перебивает слитную фразу.", !wakeOn)}
   {/if}
   {@render toggle("Озвучивать ошибки Алисой", "voice_error_alice", settings.voice_error_alice !== false,
     (value) => saveToggle("voice_error_alice", value, "Алиса сообщит, если голосовой ИИ не ответит", "Голосовые уведомления об ошибках выключены"),
     "Если голосовой движок недоступен, Алиса коротко назовёт причину. Ночью молчит.")}
   {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
     (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
-    "Меньше ложных срабатываний: если имя расслышано неуверенно, колонка молчит, пока не найдёт его в расшифровке. Для Gemini, OpenAI, Grok и ElevenLabs.")}
+    "Для слов, которые распознаёт модель Джарвиса. При неуверенном распознавании ждёт подтверждения в расшифровке. Для Gemini, OpenAI, Grok и ElevenLabs.", !detectorOn)}
   {#each ranges as range (range.key)}
-    <div class="f">
+    <div class="f" class:wake-disabled={range.key === "wake_sensitivity" && !detectorOn}>
       <label for={"speaker-" + range.key}>{range.label}</label>
       <SettingRange id={"speaker-" + range.key} label={range.label} min={range.min} max={range.max} step={range.step}
-        value={settings[range.key] ?? range.min} format={range.format} disabled={pending.has(range.key)}
+        value={settings[range.key] ?? range.min} format={range.format} disabled={pending.has(range.key) || (range.key === "wake_sensitivity" && !detectorOn)}
         onchange={(value) => saveRange(range, value)} />
       {#if range.hint}<small>{range.hint}</small>{/if}
       {#if range.key === "mic_gain_db" && settings.standalone_no_alice && (settings.mic_gain_db ?? 0) > 12}
@@ -642,13 +650,11 @@
       {/if}
     </div>
   {/each}
-  {#if state.speaker?.wake_model}
-    <HearingWizard {settings} {save} {pending} />
-  {/if}
+  <HearingWizard {settings} {save} {pending} disabled={!wakeOn || !wakeKinds.jarvis || !state.speaker?.wake_model} />
   {#if !settings.standalone_no_alice}
     {@render toggle("Лучше слышать имя рядом с Алисой", "alice_wake_channels", !!settings.alice_wake_channels,
       (value) => saveToggle("alice_wake_channels", value, "Имя ищется в тех же каналах, что и у Алисы", "Имя ищется только в основном канале"),
-      "Колонка ищет имя ещё в двух каналах, по которым слушает сама Алиса. Издалека и при телевизоре находит чаще, но процессор занят сильнее. Если вы только что обновились, один раз перезапустите колонку.")}
+      "Модель Джарвиса ищет имя ещё в двух каналах, по которым слушает сама Алиса. Издалека и при телевизоре находит чаще, но процессор занят сильнее. Если вы только что обновились, один раз перезапустите колонку.", !detectorOn)}
   {/if}
   {@render toggle("Сильнее убирать своё эхо", "echo_raw_mic", !!settings.echo_raw_mic,
     (value) => saveToggle("echo_raw_mic", value, "Эхо убирается по сырому микрофону", "Микрофон снова идёт через шумодав прошивки"),
@@ -873,4 +879,5 @@
 
 <style>
   .f.off :global(.rng) {opacity:.4}
+  .wake-disabled {opacity:.55}
 </style>
