@@ -8,7 +8,7 @@
     probeBody,
   } from "#helpers/hearing.js";
 
-  let { settings, save, pending } = $props();
+  let { settings, save, pending, disabled = false } = $props();
 
   const controller = new AbortController();
   onMount(() => () => controller.abort());
@@ -47,7 +47,7 @@
   }
 
   async function listen() {
-    if (listening) return;
+    if (disabled || listening) return;
     listening = true;
     error = "";
     note = "";
@@ -66,7 +66,7 @@
 
   async function apply() {
     const next = changes;
-    if (!next || saving) return;
+    if (disabled || !next || saving) return;
     const before = { wake_sensitivity: settings.wake_sensitivity, mic_gain_db: settings.mic_gain_db ?? 0 };
     await save("wake_sensitivity", () => next, () => appliedMessage(next, before));
     // Колонка отказала: совет остаётся, можно нажать ещё раз.
@@ -78,11 +78,11 @@
   }
 </script>
 
-<div class="f">
+<div class="f" class:wake-disabled={disabled}>
   <label for="hearing-wizard">Подобрать слух</label>
   {#if !open}
-    <button id="hearing-wizard" type="button" class="btn" onclick={() => open = true}>Подобрать слух</button>
-    <small>Колонка послушает, как вы зовёте её из разных мест, и подскажет чувствительность и общее усиление.</small>
+    <button id="hearing-wizard" type="button" class="btn" {disabled} onclick={() => open = true}>Подобрать слух</button>
+    <small>Колонка послушает, как вы зовёте «Джарвис» из разных мест, и подскажет чувствительность и общее усиление. Для проверки включите отклик и назначьте слово «Джарвис» ассистенту.</small>
   {:else}
     <small>
       Встаньте там, откуда обычно зовёте, нажмите «Слушать» и в течение трёх секунд скажите «Джарвис» обычным голосом.
@@ -91,11 +91,11 @@
       Сейчас: чувствительность {settings.wake_sensitivity ?? 5}, общее усиление +{settings.mic_gain_db ?? 0} дБ.
     </small>
     <div class="row">
-      <button id="hearing-wizard" type="button" class="btn primary" disabled={listening} onclick={listen}>
+      <button id="hearing-wizard" type="button" class="btn primary" disabled={disabled || listening} onclick={listen}>
         {listening ? "Слушаю…" : "Слушать"}
       </button>
       {#if attempts.length}
-        <button type="button" class="btn ghost" disabled={listening} onclick={reset}>Начать заново</button>
+        <button type="button" class="btn ghost" disabled={disabled || listening} onclick={reset}>Начать заново</button>
       {/if}
       <button type="button" class="btn ghost" disabled={listening} onclick={close}>Закрыть</button>
     </div>
@@ -114,7 +114,7 @@
       <p class="note" aria-live="polite"><b>{advice.text}</b></p>
       {#if changes}
         <div class="row">
-          <button type="button" class="btn primary" disabled={saving || listening} onclick={apply}>Применить</button>
+          <button type="button" class="btn primary" disabled={disabled || saving || listening} onclick={apply}>Применить</button>
         </div>
       {:else if advice.kind === "ok"}
         <p class="note">Сейчас так и стоит, менять ничего не нужно.</p>
@@ -125,4 +125,5 @@
 
 <style>
   .attempts {margin:0; padding-left:20px}
+  .wake-disabled {opacity:.55}
 </style>
